@@ -670,8 +670,16 @@ test("the Desktop transport advertises the jobs methods and event", (t) => {
 		"get_usage_stats",
 		"get_update_status",
 		"run_command",
+		"list_agent_definitions",
+		"get_status",
+		"get_background_subagents",
+		"set_background_subagents",
+		"get_profile_binding",
+		"clear_profile_binding",
+		"get_auth_status",
+		"reload_credentials",
 	]);
-	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "session_state_changed", "review_mode_changed"]);
+	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "session_state_changed", "review_mode_changed", "profile_binding_changed"]);
 });
 
 test("list_jobs answers jobs_unavailable through the transport without an owner extension", async (t) => {
@@ -1109,7 +1117,7 @@ test("a reset during discovery answers get_job_output with jobs_unavailable and 
 	let outputCalls = 0;
 	const service: DesktopJobsService = {
 		schema: DESKTOP_JOBS_SERVICE_SCHEMA,
-		read: () => ({ sessionId: "session-a", jobs: [] }),
+		read: () => ({ sessionId: "session-a", jobs: [], truncated: false }),
 		cancel: () => ({ kind: "not_found" }),
 		output: () => {
 			outputCalls += 1;

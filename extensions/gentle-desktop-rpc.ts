@@ -46,6 +46,15 @@ import { DESKTOP_UPDATES_EVENTS, DESKTOP_UPDATES_METHODS } from "../lib/desktop-
 import { DesktopUpdatesBridge, type UpdateSourcesFactory } from "../lib/desktop-updates-service.ts";
 import { DESKTOP_COMMANDS_EVENTS, DESKTOP_COMMANDS_METHODS } from "../lib/desktop-rpc-commands.ts";
 import { DesktopCommandsBridge } from "../lib/desktop-commands-service.ts";
+import { DESKTOP_AGENT_DEFINITIONS_EVENTS, DESKTOP_AGENT_DEFINITIONS_METHODS } from "../lib/desktop-rpc-agent-definitions.ts";
+import { DesktopAgentDefinitionsBridge, type AgentDefinitionsLocationFactory } from "../lib/desktop-agent-definitions-service.ts";
+import { DESKTOP_STATUS_EVENTS, DESKTOP_STATUS_METHODS } from "../lib/desktop-rpc-status.ts";
+import { DesktopStatusBridge } from "../lib/desktop-status-service.ts";
+import { DESKTOP_BACKGROUND_SUBAGENTS_EVENTS, DESKTOP_BACKGROUND_SUBAGENTS_METHODS } from "../lib/desktop-rpc-background-subagents.ts";
+import { DesktopBackgroundSubagentsBridge } from "../lib/desktop-background-subagents-service.ts";
+import { DESKTOP_PROFILE_BINDING_EVENTS, DESKTOP_PROFILE_BINDING_METHODS, DesktopProfileBindingBridge } from "../lib/desktop-rpc-profile-binding.ts";
+import { DESKTOP_AUTH_EVENTS, DESKTOP_AUTH_METHODS } from "../lib/desktop-rpc-auth.ts";
+import { DesktopAuthBridge } from "../lib/desktop-auth-service.ts";
 import { isInteractiveRpcHost } from "../lib/rpc-host.ts";
 import type { DesktopChangeTimers, DesktopDirectoryWatch } from "../lib/desktop-rpc-config-watch.ts";
 
@@ -56,6 +65,8 @@ export interface DesktopRpcExtensionOptions {
 	/** Test seams for `get_update_status`; production reads the real update sources. */
 	updateSources?: UpdateSourcesFactory;
 	updateTimeoutMs?: number;
+	/** Test seam for `list_agent_definitions`; production uses the session's discovery roots. */
+	agentDefinitionsLocation?: AgentDefinitionsLocationFactory;
 }
 
 function publisher(ctx: ExtensionContext): DesktopRpcPublish {
@@ -135,6 +146,11 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		...(options.updateTimeoutMs === undefined ? {} : { timeoutMs: options.updateTimeoutMs }),
 	});
 	const commands = new DesktopCommandsBridge(pi);
+	const packageStatus = new DesktopStatusBridge(pi);
+	const auth = new DesktopAuthBridge();
+	const profileBinding = new DesktopProfileBindingBridge(pi);
+	const backgroundSubagents = new DesktopBackgroundSubagentsBridge(pi);
+	const agentDefinitions = new DesktopAgentDefinitionsBridge(options.agentDefinitionsLocation === undefined ? {} : { location: options.agentDefinitionsLocation });
 	const domain: DesktopRpcDomain = (method, params) => {
 		// The requestId of the request being dispatched, captured synchronously.
 		// The fall-through below awaits other bridges first, and the command
@@ -143,8 +159,15 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		// `abandonPending` and to publish its answer from the replacement
 		// (odd/tasks/desktop-run-command-switch-answer.md).
 		const requestId = dispatchingRequestId;
+		// Captured before any await: a background-subagents write dispatched before a
+		// session reset must not run under the replacement session.
+		const backgroundGeneration = backgroundSubagents.dispatchGeneration();
 		const sessionsOutcome = sessionList.handle(method, params, requestId);
 		if (sessionsOutcome !== undefined) return sessionsOutcome;
+		// Config and tools are synchronous bridges; permission, usage, design, jobs,
+		// profiles, agents, changes, review, stats, and updates answers are awaited in fall-through order, so an unknown
+		// method still resolves to the router's `unsupported_method` instead of an
+		// early `undefined`.
 		// Config and tools are synchronous bridges; permission, usage, design, jobs,
 		// profiles, agents, changes, review, stats, and updates answers are awaited in fall-through order, so an unknown
 		// method still resolves to the router's `unsupported_method` instead of an
@@ -153,6 +176,9 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		if (configOutcome !== undefined) return configOutcome;
 		const toolsOutcome = tools.handle(method, params);
 		if (toolsOutcome !== undefined) return toolsOutcome;
+		// Agent definitions are a synchronous file read as well.
+		const definitionsOutcome = agentDefinitions.handle(method, params);
+		if (definitionsOutcome !== undefined) return definitionsOutcome;
 		return (async () => {
 			const permissionOutcome = await permissions.handle(method, params);
 			if (permissionOutcome !== undefined) return permissionOutcome;
@@ -164,6 +190,8 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 			if (jobsOutcome !== undefined) return jobsOutcome;
 			const profilesOutcome = await profiles.handle(method, params);
 			if (profilesOutcome !== undefined) return profilesOutcome;
+			const bindingOutcome = await profileBinding.handle(method, params);
+			if (bindingOutcome !== undefined) return bindingOutcome;
 			const agentsOutcome = await agents.handle(method, params);
 			if (agentsOutcome !== undefined) return agentsOutcome;
 			const worktreeOutcome = await worktree.handle(method, params);
@@ -180,12 +208,18 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 			if (statsOutcome !== undefined) return statsOutcome;
 			const commandsOutcome = await commands.handle(method, params, requestId);
 			if (commandsOutcome !== undefined) return commandsOutcome;
+			const statusOutcome = await packageStatus.handle(method, params);
+			if (statusOutcome !== undefined) return statusOutcome;
+			const authOutcome = await auth.handle(method, params);
+			if (authOutcome !== undefined) return authOutcome;
+			const backgroundOutcome = await backgroundSubagents.handle(method, params, backgroundGeneration);
+			if (backgroundOutcome !== undefined) return backgroundOutcome;
 			return updates.handle(method, params);
 		})();
 	};
-	const events = [...DESKTOP_CONFIG_EVENTS, DESKTOP_PERMISSION_EVENT, ...DESKTOP_USAGE_EVENTS, ...DESKTOP_DESIGN_EVENTS, ...DESKTOP_JOBS_EVENTS, ...DESKTOP_PROFILES_EVENTS, ...DESKTOP_AGENTS_EVENTS, ...DESKTOP_SESSION_STATE_EVENTS, ...DESKTOP_SESSIONS_EVENTS, ...DESKTOP_CHANGES_EVENTS, ...DESKTOP_REVIEW_EVENTS, ...DESKTOP_STATS_EVENTS, ...DESKTOP_UPDATES_EVENTS, ...DESKTOP_COMMANDS_EVENTS];
+	const events = [...DESKTOP_CONFIG_EVENTS, DESKTOP_PERMISSION_EVENT, ...DESKTOP_USAGE_EVENTS, ...DESKTOP_DESIGN_EVENTS, ...DESKTOP_JOBS_EVENTS, ...DESKTOP_PROFILES_EVENTS, ...DESKTOP_AGENTS_EVENTS, ...DESKTOP_SESSION_STATE_EVENTS, ...DESKTOP_SESSIONS_EVENTS, ...DESKTOP_CHANGES_EVENTS, ...DESKTOP_REVIEW_EVENTS, ...DESKTOP_STATS_EVENTS, ...DESKTOP_UPDATES_EVENTS, ...DESKTOP_COMMANDS_EVENTS, ...DESKTOP_AGENT_DEFINITIONS_EVENTS, ...DESKTOP_STATUS_EVENTS, ...DESKTOP_BACKGROUND_SUBAGENTS_EVENTS, ...DESKTOP_PROFILE_BINDING_EVENTS, ...DESKTOP_AUTH_EVENTS];
 	const router = new DesktopRpcRouter(
-		["capabilities", "get_snapshot", ...DESKTOP_CONFIG_METHODS, ...DESKTOP_PERMISSION_METHODS, ...DESKTOP_USAGE_METHODS, ...DESKTOP_DESIGN_METHODS, ...DESKTOP_JOBS_METHODS, ...DESKTOP_PROFILES_METHODS, ...DESKTOP_AGENTS_METHODS, ...DESKTOP_WORKTREE_METHODS, ...DESKTOP_MCP_METHODS, ...DESKTOP_PROFILE_METHODS, ...DESKTOP_TOOLS_METHODS, ...DESKTOP_SESSIONS_METHODS, ...DESKTOP_CHANGES_METHODS, ...DESKTOP_REVIEW_METHODS, ...DESKTOP_STATS_METHODS, ...DESKTOP_UPDATES_METHODS, ...DESKTOP_COMMANDS_METHODS],
+		["capabilities", "get_snapshot", ...DESKTOP_CONFIG_METHODS, ...DESKTOP_PERMISSION_METHODS, ...DESKTOP_USAGE_METHODS, ...DESKTOP_DESIGN_METHODS, ...DESKTOP_JOBS_METHODS, ...DESKTOP_PROFILES_METHODS, ...DESKTOP_AGENTS_METHODS, ...DESKTOP_WORKTREE_METHODS, ...DESKTOP_MCP_METHODS, ...DESKTOP_PROFILE_METHODS, ...DESKTOP_TOOLS_METHODS, ...DESKTOP_SESSIONS_METHODS, ...DESKTOP_CHANGES_METHODS, ...DESKTOP_REVIEW_METHODS, ...DESKTOP_STATS_METHODS, ...DESKTOP_UPDATES_METHODS, ...DESKTOP_COMMANDS_METHODS, ...DESKTOP_AGENT_DEFINITIONS_METHODS, ...DESKTOP_STATUS_METHODS, ...DESKTOP_BACKGROUND_SUBAGENTS_METHODS, ...DESKTOP_PROFILE_BINDING_METHODS, ...DESKTOP_AUTH_METHODS],
 		// `session_snapshot` is advertised only while the feed owner seam is wired.
 		() => (sessions.wired ? [...events, ...DESKTOP_SESSION_EVENTS] : events),
 		() => config.snapshotState(),
@@ -218,6 +252,11 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		stats.reset();
 		updates.reset();
 		commands.reset();
+		agentDefinitions.reset();
+		packageStatus.reset();
+		backgroundSubagents.reset();
+		profileBinding.reset();
+		auth.reset();
 		router.stop();
 		activePublish = undefined;
 		retiredPublish = undefined;
@@ -264,6 +303,10 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		void permissions.wire((event, data) => router.emit(event, data));
 		config.attach(ctx);
 		config.wire((event, data) => router.emit(event, data));
+		// Binding writes made outside Desktop RPC (the /gentle:profiles screen, a
+		// resume restoring the record) become `profile_binding_changed` events.
+		profileBinding.attach(ctx);
+		profileBinding.wire((event, data) => router.emit(event, data));
 	});
 
 	pi.on("session_shutdown", () => {
@@ -294,6 +337,11 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		stats.reset();
 		updates.reset();
 		commands.reset();
+		agentDefinitions.reset();
+		packageStatus.reset();
+		backgroundSubagents.reset();
+		profileBinding.reset();
+		auth.reset();
 		router.stop();
 	});
 
@@ -327,6 +375,11 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 			stats.attach(ctx);
 			updates.attach(ctx);
 			commands.attach(ctx);
+			agentDefinitions.attach(ctx);
+			packageStatus.attach(ctx);
+			backgroundSubagents.attach(ctx);
+			profileBinding.attach(ctx);
+			auth.attach(ctx);
 			dispatchingRequestId = desktopRequestId(args);
 			let pending: void | Promise<void>;
 			try {

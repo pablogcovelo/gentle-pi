@@ -82,7 +82,7 @@ gone or that were not updated for a day. The folder is created `0700` and files
 | `stats` | `turns`, `toolCalls`, `toolErrors`, `cost`, token counts, `cacheHitRate`, `durationMs`, `models[]` |
 | `activity` | `state` (`working`, `waiting`, `blocked`, `idle`), `streaming`, ODD `phase` and `phaseLabel`, `blockedLabel`; S15: `agents` and `jobs` (the session's subagents and background jobs that still run, the same numbers as `agents.active` and `jobs.running`) and `label`, the words every desktop region shows: "Working · 2 agents" while the turn runs, "Waiting on 2 agents · 1 job" once the turn ended but that work still runs (`waiting`, never `idle`), the blocker's label, else "Idle". Background subagents are the agents owner's, not the jobs registry's: they count in `agents`, never in `jobs` |
 | `pendingQuestion` | the open question or `null` (below) |
-| `commands` | the session's slash commands for the desktop palette and the composer's `/` menu: `items[]` (`name`, `description`, `args`, `terminal`, `runnable`, `source`) and `truncated` (below) |
+| `commands` | the session's slash commands for the desktop palette and the composer's `/` menu: `items[]` (`name`, `description`, `args`, `terminal`, `runnable`, `rpc`, `source`) and `truncated` (below) |
 
 `pendingQuestion.kind` is `choice` (`ask_user_choice`), `questionnaire`
 (`ask_user_question`), `prompt` (an extension dialog: `promptKind` is `select`,
@@ -121,7 +121,12 @@ derivable from `source` or `terminal`, and it is `false` for every other built-i
 (`scoped-models` included: pi exposes model scoping only as the read-only
 `ctx.scopedModels` snapshot, so the host could not keep the promise) and for
 every `extension`, `prompt` and `skill` entry, whose execution lives in
-pi's TUI. The
+pi's TUI. `rpc` is `true` when the command works from an RPC
+client (Gentle Shell's own declaration in `lib/desktop-command-rpc.ts` for extension
+commands, a matching Pi RPC command for built-ins, always for prompt templates and
+skills) and `false` otherwise, including every undeclared extension command; it never
+changes `terminal`, which keeps its meaning for Herdr, and `send_prompt` still refuses
+extension commands (`terminal_command`). The
 desktop RPC's own `gentle:desktop` channel is never listed; source paths never
 reach the file.
 
