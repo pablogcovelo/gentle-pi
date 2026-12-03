@@ -20,6 +20,7 @@ import {
 } from "../lib/desktop-rpc-review.ts";
 import { DesktopReviewBridge, discoverDesktopReviewService } from "../lib/desktop-review-service.ts";
 import { beginDesktopReviewModeSet, desktopReviewModeConfirmation, endDesktopReviewModeSet } from "../lib/desktop-rpc-review.ts";
+import { DESKTOP_AUTH_EVENTS } from "../lib/desktop-rpc-auth.ts";
 import { NATIVE_REVIEW_ERROR_CODE, NATIVE_REVIEW_OPERATION, NativeReviewCliError, type NativeReviewCli, type NativeReviewModeRequest } from "../lib/native-review-cli.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 
@@ -380,7 +381,12 @@ test("the Desktop transport advertises the review methods and event", async (t) 
 	const at = data.methods.indexOf("get_review_mode");
 	assert.notEqual(at, -1);
 	assert.deepEqual(data.methods.slice(at, at + 2), ["get_review_mode", "set_review_mode"]);
-	assert.deepEqual(data.events.slice(-2), ["review_mode_changed", "profile_binding_changed"]);
+	const reviewAt = data.events.indexOf("review_mode_changed");
+	assert.deepEqual(
+		data.events.slice(reviewAt),
+		["review_mode_changed", "profile_binding_changed", ...DESKTOP_AUTH_EVENTS],
+		"the review event is advertised immediately before the binding event, with the auth events last",
+	);
 });
 
 test("get_review_mode answers review_unavailable through the transport without an owner extension", async (t) => {

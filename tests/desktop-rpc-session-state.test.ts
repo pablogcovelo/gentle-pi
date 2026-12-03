@@ -110,7 +110,7 @@ test("the Desktop transport advertises session_state_changed after the existing 
 		"agents_update",
 		"session_state_changed",
 		"review_mode_changed",
-		"profile_binding_changed",
+		"profile_binding_changed", "login_prompt", "login_progress", "login_complete", "login_failed", "login_cancelled",
 	]);
 });
 

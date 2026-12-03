@@ -143,9 +143,9 @@ test("capabilities advertise the wired permission domain and no agent tool", asy
 		"get_profile_binding",
 		"clear_profile_binding",
 		"get_auth_status",
-		"reload_credentials",
+		"reload_credentials", "begin_login", "answer_login", "cancel_login", "logout",
 	]);
-	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "session_state_changed", "review_mode_changed", "profile_binding_changed"]);
+	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "session_state_changed", "review_mode_changed", "profile_binding_changed", "login_prompt", "login_progress", "login_complete", "login_failed", "login_cancelled"]);
 	assert.deepEqual(app.tools, [], "the control surface is never an agent-callable tool");
 });
 
