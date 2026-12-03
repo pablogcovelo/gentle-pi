@@ -64,14 +64,14 @@ Returns the currently implemented contract; clients must not infer support from 
   "schema": "gentle-shell.desktop-rpc/v1",
   "command": "gentle:desktop",
   "widget": "gentle-desktop-rpc",
-  "methods": ["capabilities", "get_snapshot", "get_config", "set_config", "get_permission_mode", "set_permission_mode", "get_subscription_usage", "refresh_subscription_usage", "get_design_canvas", "list_jobs", "cancel_job", "get_job_output", "apply_profile", "list_subagents", "cancel_subagent", "get_subagent_thread", "get_worktree_changes", "mcp_status", "get_active_profile", "tool_vocabulary", "list_sessions", "switch_session", "get_changes", "get_change_diff", "get_review_mode", "set_review_mode", "get_usage_stats", "get_update_status", "run_command", "list_agent_definitions", "get_status", "get_background_subagents", "set_background_subagents", "get_profile_binding", "clear_profile_binding", "get_auth_status", "reload_credentials"],
-  "events": ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "session_state_changed", "review_mode_changed", "session_snapshot", "profile_binding_changed"]
+  "methods": ["capabilities", "get_snapshot", "get_config", "set_config", "get_permission_mode", "set_permission_mode", "get_subscription_usage", "refresh_subscription_usage", "get_design_canvas", "list_jobs", "cancel_job", "get_job_output", "apply_profile", "list_subagents", "cancel_subagent", "get_subagent_thread", "get_worktree_changes", "mcp_status", "get_active_profile", "tool_vocabulary", "list_sessions", "switch_session", "get_changes", "get_change_diff", "get_review_mode", "set_review_mode", "get_usage_stats", "get_update_status", "run_command", "list_agent_definitions", "get_status", "get_background_subagents", "set_background_subagents", "get_profile_binding", "clear_profile_binding", "get_auth_status", "reload_credentials", "begin_login", "answer_login", "cancel_login", "logout"],
+  "events": ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "session_state_changed", "review_mode_changed", "session_snapshot", "profile_binding_changed", "login_prompt", "login_progress", "login_complete", "login_failed", "login_cancelled"]
 }
 ```
 
 The permission methods, the bounded config read and write, the subscription-usage read and refresh, the design-canvas read, the background-jobs list, cancel, and output read, the profile apply, the subagents list, cancel, and thread read, the review-mode read and change, the cross-session usage-stats read, the update-status read, and the `config_changed`, `permission_mode_changed`, `rate_limit`, `design_canvas`, `jobs_update`, `profile_applied`, `agents_update`, and `review_mode_changed` events are advertised because this extension wires them. `set_config` and `config_changed` are advertised only because the config bridge actually implements that writer — advertising is not a forward-looking wish list. The design slice advertises exactly its one read method and its one transition event, not the canvas `open`/`stop` actions, which stay the `gentle_design` tool's job. The jobs slice advertises exactly its list, cancel, and output-read methods and its one registry-change event, not the `bash_background`/`monitor` start tools, which stay agent tools. The profiles slice advertises exactly its one apply method and its one applied event; profile edits stay `set_config`. The subagents slice advertises exactly its list, cancel, and thread-read methods and its one transition event, not the agent dispatch tools, which stay agent tools. `session_snapshot` is the one entry that depends on the session: it is listed only while the feed owner seam (`extensions/gentle-desktop-feed.ts`) is wired for this session, and absent otherwise; the `get_snapshot` method itself is always listed. The review slice advertises exactly its read and change methods and its one change event; review start, skip, and consent stay terminal-only. The stats slice advertises exactly its one read method and no event: usage stats are an explicit read. The updates slice advertises exactly its one read method and no event; running an update stays the launcher's job. The commands slice advertises exactly its one execution method and no event: it runs the catalog `get_snapshot.commands` publishes, and refuses what pi's TUI owns. The agent-definitions slice advertises exactly its one read method and no event; editing definitions stays a file edit. The package-status slice advertises exactly its one read method and no event; `/gentle:doctor` stays terminal-only. The background-subagents slice advertises exactly its read and change methods and no event; every answer carries the state. Method availability is not a claim that every dependency is loaded — see [Permission limits](#permission-limits), [Configuration limits](#configuration-limits), [Usage limits](#usage-limits), [Design limits](#design-limits), [Jobs limits](#jobs-limits), [Profiles limits](#profiles-limits), [Subagents limits](#subagents-limits), [Review limits](#review-limits), [Stats limits](#stats-limits), [Updates limits](#updates-limits), [Commands limits](#commands-limits), [Agent definitions limits](#agent-definitions-limits), [Status limits](#status-limits), and [Background subagents limits](#background-subagents-limits).
 
-The additional worktree, MCP inventory, active-profile and tool-vocabulary reads are also advertised. `session_state_changed` is a separate push-only event at settled state changes; it does not add a polling method. See their method, event, and limits sections below. The commands slice advertises exactly its one execution method and no event: the catalog still lives in `get_snapshot.commands`, and every name `run_command` cannot execute is refused, never guessed.
+The additional worktree, MCP inventory, active-profile and tool-vocabulary reads are also advertised. The credential slice advertises its two reads and its four sign-in methods plus their five events: the reads project Pi's own registry without touching a credential, and `login`/`logout` run Pi's flow with every step pushed, because a Desktop client settles each request on its own deadline. `session_state_changed` is a separate push-only event at settled state changes; it does not add a polling method. See their method, event, and limits sections below. The commands slice advertises exactly its one execution method and no event: the catalog still lives in `get_snapshot.commands`, and every name `run_command` cannot execute is refused, never guessed.
 
 ### `run_command`
 
@@ -1737,7 +1737,7 @@ Publishing a profile to the repository is not a separate method: it is the repos
 
 ### `get_auth_status`
 
-Lists the providers this session knows models for, and whether each has credentials and of which kind. It reads Pi's model registry (`ctx.modelRegistry`) from memory: no file is read and no credential value is ever touched. Params must be an empty object. It has no side effects and emits no event.
+Lists the providers this session knows models for, whether each has credentials and of which kind, and which sign-in methods its definition allows. It reads Pi's model registry (`ctx.modelRegistry`) from memory: no file is read and no credential value is ever touched. Params must be an empty object. It has no side effects and emits no event.
 
 ```json
 {
@@ -1747,8 +1747,8 @@ Lists the providers this session knows models for, and whether each has credenti
   "ok": true,
   "data": {
     "providers": [
-      { "provider": "anthropic", "displayName": "Anthropic", "configured": true, "type": "oauth", "source": "stored" },
-      { "provider": "openai-codex", "displayName": "OpenAI Codex", "configured": false, "type": null, "source": null }
+      { "provider": "anthropic", "displayName": "Anthropic", "configured": true, "type": "oauth", "source": "stored", "methods": ["oauth", "api_key"] },
+      { "provider": "openai-codex", "displayName": "OpenAI Codex", "configured": false, "type": null, "source": null, "methods": ["oauth"] }
     ],
     "truncated": false
   }
@@ -1761,6 +1761,7 @@ Lists the providers this session knows models for, and whether each has credenti
 | `configured` | Pi has credentials it can use for this provider. |
 | `type` | `oauth` (a sign-in) or `api_key` when configured, otherwise `null`. |
 | `source` | Where Pi found them: `stored` (Pi's credential store), `runtime`, `environment`, `models_json` (a key or a command in `models.json`; which one is not said), or `extension` (a provider extension's fallback). `null` when not configured. |
+| `methods` | The sign-in methods this provider's own definition allows, in Pi's declaration order (an `oauth` method before an `api_key` one), each entry one of `oauth` and `api_key`; empty when unknown. About 9 providers accept an `oauth` sign-in and about 44 accept an `api_key`, so a client must read this instead of offering both everywhere. A session whose Pi exposes no provider definitions reports `[]` for every provider, and the client then offers no method it cannot prove. |
 
 The registry's status label (an environment variable name or a command) never crosses, nor any value. Errors: `invalid_request` (any param), and `auth_unavailable` (no registry in this session, or the registry read failed).
 
@@ -1773,6 +1774,41 @@ Makes this session pick up credentials added or removed elsewhere (another termi
 ```
 
 `failedProviders` lists the ids whose refresh reported an error; the error text never crosses. Errors: `invalid_request`, `auth_unavailable` (no registry in this session, or the session was replaced during the reload), and `reload_failed` (the refresh itself failed).
+
+### `begin_login`
+
+Starts a provider sign-in with Pi's own flow: the desktop renders what Pi asks for, while Pi performs PKCE, the loopback callback server, the device-code poll and the token exchange. It answers immediately and the flow continues by event, because a Desktop client settles each request on its own deadline and a flow waiting for a human in an answer would expire while the child kept running.
+
+```json
+{ "schema": "gentle-shell.desktop-rpc/v1", "requestId": "desktop-98", "method": "begin_login", "params": { "provider": "anthropic", "method": "oauth" } }
+```
+
+| Param | Required | Values | Meaning |
+| --- | --- | --- | --- |
+| `provider` | yes | a provider id from `get_auth_status` | The provider to sign in to. |
+| `method` | yes | `oauth` or `api_key` | The method, which must appear in that provider's `get_auth_status.methods`. |
+
+Answer: `{ "loginId": "login-1" }`. One flow runs per session, and a `begin_login` while a flow is already running **supersedes** it instead of being refused: the running flow is cancelled first (Pi's signal fires, its pending questions are dropped, and its `login_cancelled` carries `reason: "superseded"`), and then the new flow starts; the answer is always the new flow's `loginId`. A client that lost track of its open flow can therefore always sign in again without cancelling by hand. The only `auth_busy` left answers while another `begin_login` is still in flight — between its dispatch and the flush behind its answer, a moment that clears by itself and can never wedge; retrying after that answer succeeds. Errors: `invalid_request`, `auth_unavailable`, `unknown_provider`, `method_unavailable` (the provider's definition does not offer that method), and `auth_busy` (a `begin_login` is still in flight; the refused request started nothing).
+
+| Event | Data |
+| --- | --- |
+| `login_prompt` | `{loginId, kind, answerable, message?, promptId?, placeholder?, options?, url?, instructions?, userCode?, verificationUri?, expiresInSeconds?, intervalSeconds?, links?}` — `answerable: false` marks a notice (the authorization URL, a device code, an informational line) and carries no `promptId`; `answerable: true` carries the `promptId` an `answer_login` must name. |
+| `login_progress` | `{loginId, phase: "waiting", message}` |
+| `login_complete` | `{loginId, provider, providers, truncated}` — the same projection `get_auth_status` answers, after Pi's own refresh. The session's registry is refreshed offline behind the event, so a subsequent `get_auth_status` agrees, and the event carries only the fields that projection exposes: a row answers exactly what that projection answers — `configured` is a boolean, a `source` outside the read path's vocabulary is `null`, and `methods` never claim a method the provider's own definition refuses. |
+| `login_failed` | `{loginId, provider, code, message}` with `code` in the closed set `denied`, `exchange_failed`, `unsupported_method`, `internal_error`. A provider's own error text never crosses; the client maps the code. |
+| `login_cancelled` | `{loginId, provider, reason: "user"\|"superseded"\|"session_changed"}` — `superseded` when a `begin_login` cancelled the flow to start a new one. |
+
+### `answer_login`
+
+Answers one open question of a running flow. Params are `{loginId, promptId, value}`, or `{loginId, promptId, cancelled: true}` to refuse that step. `value` is the entered text or the selected option id, and it travels desktop-to-child only: it is handed to Pi and never echoed in an answer or an event. Errors: `invalid_request`, `unknown_login` (the flow ended, was cancelled, or the session was replaced), and `stale_prompt` (Pi already moved past that question, for example when a manual-code prompt lost the race to the loopback callback).
+
+### `cancel_login`
+
+Aborts the running flow: Pi's signal fires, its pending questions are dropped, and `login_cancelled` with `reason: "user"` follows. Params are `{loginId}`. Errors: `invalid_request` and `unknown_login`. The verb is idempotent and can never wedge the session: cancelling a flow that has already ended (completed, failed, cancelled, or superseded) answers `unknown_login` and leaves the next `begin_login` unaffected.
+
+### `logout`
+
+Signs a provider out of Pi's credential store and answers the refreshed projection (`{providers, truncated}`, exactly as `get_auth_status`). The helper's raw answer never crosses: a row whose provider is not a plain id is dropped, a status `label` or any other field the projection does not expose never crosses, and a row's `methods` are checked against the same provider-definitions derivation `get_auth_status` reads. Params are `{provider}`. Errors: `invalid_request`, `auth_unavailable`, and `logout_failed`; a provider error never crosses, because it can carry a URL or a response body. It emits no event, so a client that also shows a live list reconciles from this answer. Signing out a provider that holds no stored credential is not an error — Pi deletes unconditionally — so an unknown id answers the unchanged projection.
 
 ## Responses
 
@@ -1803,7 +1839,7 @@ Failure:
 }
 ```
 
-Current error codes are `invalid_request`, `unknown_store`, `read_only`, `invalid_data`, `revision_conflict`, `write_failed`, `unsupported_method`, `permission_unavailable`, `permission_denied`, `config_unavailable`, `usage_unavailable`, `design_unavailable`, `jobs_unavailable`, `agents_unavailable`, `changes_unavailable`, `profiles_unavailable`, `unknown_profile`, `profile_apply_busy`, `sessions_unavailable`, `session_switching`, `review_unavailable`, `review_mode_busy`, `stats_unavailable`, `not_found`, `unknown_root`, `worktree_unavailable`, `session_unavailable`, `updates_unavailable`, `mcp_unavailable`, `profile_unavailable`, and `internal_error`. A request that cannot supply a valid correlation ID uses `requestId: null`. State/provider failures use the generic `internal_error` message rather than exposing raw paths, credentials, or provider errors. Transport failures from `setWidget` are never retried as a second response.
+Current error codes are `invalid_request`, `unknown_store`, `read_only`, `invalid_data`, `revision_conflict`, `write_failed`, `unsupported_method`, `permission_unavailable`, `permission_denied`, `config_unavailable`, `usage_unavailable`, `design_unavailable`, `jobs_unavailable`, `agents_unavailable`, `changes_unavailable`, `profiles_unavailable`, `unknown_profile`, `profile_apply_busy`, `sessions_unavailable`, `session_switching`, `review_unavailable`, `review_mode_busy`, `stats_unavailable`, `not_found`, `unknown_root`, `worktree_unavailable`, `session_unavailable`, `updates_unavailable`, `mcp_unavailable`, `profile_unavailable`, `unknown_provider`, `method_unavailable`, `auth_busy`, `unknown_login`, `stale_prompt`, `logout_failed`, and `internal_error`. A request that cannot supply a valid correlation ID uses `requestId: null`. State/provider failures use the generic `internal_error` message rather than exposing raw paths, credentials, or provider errors. Transport failures from `setWidget` are never retried as a second response.
 
 | Code | Meaning |
 | --- | --- |
@@ -1837,6 +1873,12 @@ Current error codes are `invalid_request`, `unknown_store`, `read_only`, `invali
 | `updates_unavailable` | The update sources could not be read for this session. |
 | `mcp_unavailable` | No session context is bound for the MCP inventory read. |
 | `profile_unavailable` | No session context is bound for the active-profile read. |
+| `unknown_provider` | `begin_login` named a provider `get_auth_status` does not list. No flow was started. |
+| `method_unavailable` | The provider's definition does not offer the requested sign-in method. No flow was started. |
+| `auth_busy` | A `begin_login` is still in flight; the refused request started nothing, and a retry after that answer succeeds. A `begin_login` while a flow is open never answers this: it supersedes the running flow. |
+| `unknown_login` | `answer_login` or `cancel_login` named a flow that is not running — it ended, was cancelled, or the session was replaced. |
+| `stale_prompt` | Pi already moved past that question; the answer was dropped and the flow continues. |
+| `logout_failed` | The provider could not be signed out; the answer carries the closed wording and no event is emitted. |
 | `internal_error` | Unexpected failure; message stays generic. |
 
 Three unavailable reads — `usage_unavailable`, `agents_unavailable`, and `worktree_unavailable` — carry an optional `reason` token beside `code` and `message`: `no_host` means no Desktop command has bound a session context yet, `owner_unavailable` means the owning extension answered nothing usable, and `owner_answer_rejected` means it answered a shape the projection refused. The vocabulary is closed (`DESKTOP_UNAVAILABLE_REASON` in `lib/desktop-rpc.ts`), so a client tells a missing channel from a channel that answered nothing without parsing English. Every other `*_unavailable` code keeps the older `{ code, message }` shape with no `reason`.
@@ -2393,10 +2435,12 @@ The event rides the same router sequencer as every other event: `seq` keeps the 
 
 ## Credential limits
 
-- **Status, never values.** Only `getAll`, `getProviderAuthStatus`, `isUsingOAuth`, `getProviderDisplayName`, and `refresh` are called. The slice never reads `auth.json` and never calls a registry method that returns a key or a token.
-- **No sign-in or sign-out.** Signing in stays with Pi's login flow; removing credentials is out of scope.
+- **Status, never values.** The status reads call only `getAll`, `getProviderAuthStatus`, `isUsingOAuth`, `getProviderDisplayName`, `getProvider(id)`, `getProviders`, and `refresh`. The slice never reads `auth.json` and never calls a registry method that returns a key or a token.
+- **Sign-in and sign-out ship.** The slice's six methods are the two status reads (`get_auth_status`, `reload_credentials`) plus four sign-in methods (`begin_login`, `answer_login`, `cancel_login`, `logout`) with their five events. A sign-in runs Pi's own flow — not a reimplementation — inside a helper process the bridge spawns beside the running Pi and that owns its own Pi `ModelRuntime`: the same class the chat session builds, created against the SAME agent directory the chat resolves, so a sign-in writes exactly the credentials the session reads. `logout` removes a stored credential through the same runtime.
+- **Ordering.** The helper writes a `begin` answer before its first prompt event, and the bridge publishes a request's response frame before every flow event its turn raised. `login_complete` carries the same projection `get_auth_status` answers, and the session's registry is refreshed offline behind the event, so a subsequent `get_auth_status` agrees. `logout` refreshes the registry the same offline way before its answer, so a status read issued right after it agrees too.
+- **A standalone runtime, not the chat's registry.** The helper's runtime sees Pi's built-in provider catalog; it does not see providers registered by extensions of the running session, so a client offers sign-in only for providers `get_auth_status` lists.
 - **Offline reload.** `reload_credentials` never allows the network, so it does not fetch model catalogs.
-- **No event.** Ask again, or call `reload_credentials`, after a change elsewhere.
+- **No event for the status reads.** Ask again, or call `reload_credentials`, after a change elsewhere; the sign-in events above are the only pushes this slice makes.
 
 ## Verification
 
@@ -2427,6 +2471,9 @@ node --experimental-strip-types --test \
   tests/desktop-rpc-status.test.ts \
   tests/desktop-rpc-background-subagents.test.ts \
   tests/desktop-rpc-auth.test.ts \
+  tests/desktop-rpc-auth-login.test.ts \
+  tests/desktop-rpc-auth-login-wire.test.ts \
+  tests/desktop-auth-helper.test.ts \
   tests/maintainer/desktop-rpc.maintest.ts
 ```
 
