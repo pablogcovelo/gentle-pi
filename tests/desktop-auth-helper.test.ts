@@ -375,6 +375,53 @@ test("a begin while a flow is active supersedes it instead of refusing", () => {
 	});
 });
 
+test("a logout during an active sign-in settles the flow first, and a late completion cannot resurrect it", async () => {
+	const lines: Record<string, unknown>[] = [];
+	const signals: AbortSignal[] = [];
+	const logouts: string[] = [];
+	let configured = false;
+	let resolveLogin: (() => void) | undefined;
+	const runtime = fakeRuntime({
+		getProviderAuthStatus: () => ({ configured }),
+		logout: async (provider: string) => {
+			logouts.push(provider);
+			configured = false;
+		},
+		login: (_provider: string, _type: string, interaction: { signal: AbortSignal }) => {
+			configured = true;
+			signals.push(interaction.signal);
+			// A provider that ignores its own signal and settles only when it wants to:
+			// the case the helper's own cancel path is written not to wedge on.
+			return new Promise<void>((resolve) => {
+				resolveLogin = resolve;
+			});
+		},
+	});
+	const server = new DesktopAuthHelperServer(runtime, (line) => lines.push(JSON.parse(line) as Record<string, unknown>));
+	server.handleLine(JSON.stringify({ id: 1, verb: "begin", provider: KEY_PROVIDER, method: "api_key" }));
+	assert.deepEqual(lines[0], { id: 1, ok: true, data: { loginId: "login-1" } });
+
+	// The user logs out while that sign-in is still in flight.
+	server.handleLine(JSON.stringify({ id: 2, verb: "logout", provider: KEY_PROVIDER }));
+	// The flow is settled first, so its terminal event precedes the logout answer...
+	assert.deepEqual(lines[1], { event: "login_cancelled", data: { loginId: "login-1", provider: KEY_PROVIDER, reason: "user" } });
+	// ...the runtime's signal fired, so the login cannot keep writing credentials...
+	assert.equal(signals[0]?.aborted, true, "the in-flight sign-in's signal fired before logout");
+	// ...and the logout still answers with the fresh status, once its awaits settle.
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal((lines[2] as { id?: number })?.id, 2);
+	assert.equal((lines[2] as { ok?: boolean }).ok, true);
+	assert.deepEqual(logouts, [KEY_PROVIDER]);
+	assert.equal(configured, false, "logout cleared the credential");
+
+	// The provider settles the abandoned login anyway: it must not answer login_complete
+	// behind a logout the user already saw succeed.
+	resolveLogin?.();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(lines.some((line) => line.event === "login_complete"), false, "a login that settles after logout never completes");
+	assert.equal(configured, false, "no credential survives the logout");
+});
+
 test("cancelling an already-ended flow answers unknown_login and leaves the next begin possible", () => {
 	const lines: Record<string, unknown>[] = [];
 	const runtime = fakeRuntime({
