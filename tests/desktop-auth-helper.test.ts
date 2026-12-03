@@ -236,6 +236,177 @@ test("after a helper sign-in the session's own runtime stays stale until refresh
 	assert.equal(sessionRuntime.getProviderAuthStatus(row.provider).configured, true, "the session runtime is configured:true after refresh({allowNetwork:false})");
 });
 
+// ---- Ordering guarantee ----
+
+function fakeRuntime(overrides: Partial<HelperRuntime> = {}): HelperRuntime {
+	return {
+		getAll: () => [{ provider: KEY_PROVIDER }],
+		getProviderAuthStatus: () => ({ configured: false }),
+		getProviderDisplayName: () => "Anthropic",
+		getProviders: () => [{ id: KEY_PROVIDER, auth: { oauth: {}, apiKey: {} } }],
+		isUsingOAuth: () => false,
+		refresh: async () => ({ aborted: false, errors: new Map() }),
+		logout: async () => {},
+		settleCredentialWrites: async () => {},
+		login: async () => {
+			throw new Error("not scripted");
+		},
+		...overrides,
+	} as HelperRuntime;
+}
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("the begin answer is written before a prompt the login raised synchronously", () => {
+	const lines: Record<string, unknown>[] = [];
+	const prompts: unknown[] = [];
+	const runtime = fakeRuntime({
+		login: (_provider: string, _type: string, interaction: { prompt: (prompt: unknown) => Promise<string>; notify: (event: unknown) => void }) => {
+			// The reported blocker: a runtime that notifies before begin answers.
+			interaction.notify({ type: "progress", message: "Preparing sign-in" });
+			prompts.push(interaction.prompt({ type: "secret", message: "Enter Anthropic API key" }));
+			return new Promise(() => {});
+		},
+	});
+	const server = new DesktopAuthHelperServer(runtime, (line) => lines.push(JSON.parse(line) as Record<string, unknown>));
+	server.handleLine(JSON.stringify({ id: 1, verb: "begin", provider: KEY_PROVIDER, method: "api_key" }));
+	assert.equal((lines[0] as { id: number }).id, 1, "the answer comes first");
+	assert.equal((lines[0] as { ok: boolean }).ok, true);
+	assert.equal((lines[0] as { data: { loginId: string } }).data.loginId, "login-1");
+	const events = lines.slice(1);
+	assert.equal((events[0] as { event: string }).event, "login_progress", "the queued notice follows the answer");
+	assert.equal((events[1] as { event: string }).event, "login_prompt", "the queued question follows the notice");
+	assert.equal(typeof (events[1] as { data: { promptId?: string } }).data.promptId, "string");
+});
+
+// ---- Atomic bursts ----
+
+const drainMicrotasks = () => new Promise<void>((resolve) => queueMicrotask(() => queueMicrotask(() => resolve())));
+
+test("lines written in one turn flush as a single write, in order", async () => {
+	const chunks: string[] = [];
+	const writer = new AtomicBurstWriter({ write: (chunk: string) => chunks.push(chunk) } as unknown as NodeJS.WritableStream);
+	writer.write(JSON.stringify({ id: 1, ok: true }));
+	writer.write(JSON.stringify({ event: "login_prompt" }));
+	await drainMicrotasks();
+	const bursts = chunks.map((chunk) => chunk.split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>));
+	assert.deepEqual(bursts, [[{ id: 1, ok: true }, { event: "login_prompt" }]], "one flush carried both lines of the turn");
+	writer.write(JSON.stringify({ id: 2, ok: true }));
+	await drainMicrotasks();
+	assert.deepEqual(
+		chunks.map((chunk) => chunk.split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>)),
+		[[{ id: 1, ok: true }, { event: "login_prompt" }], [{ id: 2, ok: true }]],
+		"the next turn flushed separately, in write order",
+	);
+});
+
+// ---- Cancel settles ----
+
+test("cancel aborts the runtime's signal, settles the flow, and frees the slot", async () => {
+	const lines: Record<string, unknown>[] = [];
+	const signals: AbortSignal[] = [];
+	let loginRejected: unknown;
+	let settled: Promise<void> | undefined;
+	const runtime = fakeRuntime({
+		login: (_provider: string, _type: string, interaction: { signal: AbortSignal }) => {
+			signals.push(interaction.signal);
+			const pending = new Promise((_resolve, reject) => {
+				interaction.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+			});
+			// The flow's own promise, observed: the abort listener must REJECT it, which is
+			// what tells the helper to end the flow instead of waiting forever.
+			settled = pending.then(() => undefined, (error: unknown) => { loginRejected = error; });
+			return pending;
+		},
+	});
+	const server = new DesktopAuthHelperServer(runtime, (line) => lines.push(JSON.parse(line) as Record<string, unknown>));
+	server.handleLine(JSON.stringify({ id: 1, verb: "begin", provider: KEY_PROVIDER, method: "oauth" }));
+	server.handleLine(JSON.stringify({ id: 2, verb: "cancel", loginId: "login-1" }));
+	assert.equal(signals[0]?.aborted, true, "the runtime's signal fired");
+	assert.equal((lines[1] as { id: number }).id, 2);
+	assert.deepEqual((lines[1] as { data: unknown }).data, { cancelled: true });
+	await tick();
+	await settled;
+	assert.equal((loginRejected as { name?: string } | undefined)?.name, "AbortError", "the abort listener rejected the flow");
+	const cancelled = lines.filter((line) => (line as { event?: string }).event === "login_cancelled");
+	assert.equal(cancelled.length, 1);
+	assert.deepEqual((cancelled[0] as { data: unknown }).data, { loginId: "login-1", provider: KEY_PROVIDER, reason: "user" });
+	// The slot is free: a second sign-in is accepted instead of wedged on auth_busy.
+	lines.length = 0;
+	server.handleLine(JSON.stringify({ id: 3, verb: "begin", provider: KEY_PROVIDER, method: "oauth" }));
+	assert.equal((lines[0] as { ok?: boolean }).ok, true);
+	assert.equal((lines[0] as { data: { loginId?: string } }).data.loginId, "login-2");
+});
+
+test("a begin while a flow is active supersedes it instead of refusing", () => {
+	const lines: Record<string, unknown>[] = [];
+	const signals: AbortSignal[] = [];
+	const settled: Array<PromiseSettledResult<unknown> | undefined> = [];
+	const runtime = fakeRuntime({
+		login: (_provider: string, _type: string, interaction: { signal: AbortSignal; prompt: (prompt: unknown) => Promise<string> }) => {
+			signals.push(interaction.signal);
+			const pending = new Promise<string>((_resolve, reject) => {
+				interaction.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+			});
+			void pending.then((value) => settled.push({ status: "fulfilled", value } as PromiseSettledResult<unknown>), (error: unknown) => settled.push({ status: "rejected", reason: error }));
+			void interaction.prompt({ type: "secret", message: "Enter the API key" }).catch(() => undefined);
+			return pending;
+		},
+	});
+	const server = new DesktopAuthHelperServer(runtime, (line) => lines.push(JSON.parse(line) as Record<string, unknown>));
+	server.handleLine(JSON.stringify({ id: 1, verb: "begin", provider: KEY_PROVIDER, method: "api_key" }));
+	server.handleLine(JSON.stringify({ id: 2, verb: "begin", provider: KEY_PROVIDER, method: "api_key" }));
+	// The second begin answers ok with its own loginId — never auth_busy.
+	assert.deepEqual(lines[0], { id: 1, ok: true, data: { loginId: "login-1" } });
+	assert.equal((lines[1] as { event?: string }).event, "login_prompt");
+	assert.equal((lines[1] as { data?: { loginId?: string } }).data?.loginId, "login-1");
+	// The first flow is cancelled with the superseded reason, BEFORE the second begin answers.
+	assert.deepEqual(lines[2], { event: "login_cancelled", data: { loginId: "login-1", provider: KEY_PROVIDER, reason: "superseded" } });
+	assert.deepEqual(lines[3], { id: 2, ok: true, data: { loginId: "login-2" } });
+	// The second flow is live: its own prompt arrives.
+	assert.equal((lines[4] as { event?: string }).event, "login_prompt");
+	assert.equal((lines[4] as { data?: { loginId?: string } }).data?.loginId, "login-2");
+	// The superseded flow's signal fired; the new flow's did not.
+	assert.equal(signals[0]?.aborted, true, "the superseded flow's signal fired");
+	assert.equal(signals[1]?.aborted, false, "the new flow's signal is untouched");
+	return Promise.allSettled(signals[0] ? [settled[0]!] : []).then(() => {
+		assert.equal((settled[0] as { status?: string })?.status, "rejected", "the superseded login settled with a rejection");
+		assert.equal(((settled[0] as { status?: string; reason?: { name?: string } }).reason)?.name, "AbortError");
+	});
+});
+
+test("cancelling an already-ended flow answers unknown_login and leaves the next begin possible", () => {
+	const lines: Record<string, unknown>[] = [];
+	const runtime = fakeRuntime({
+		login: () => new Promise(() => {}),
+	});
+	const server = new DesktopAuthHelperServer(runtime, (line) => lines.push(JSON.parse(line) as Record<string, unknown>));
+	server.handleLine(JSON.stringify({ id: 1, verb: "begin", provider: KEY_PROVIDER, method: "api_key" }));
+	server.handleLine(JSON.stringify({ id: 2, verb: "cancel", loginId: "login-1" }));
+	server.handleLine(JSON.stringify({ id: 3, verb: "cancel", loginId: "login-1" }));
+	const byId = (id: number) => lines.find((line) => (line as { id?: number }).id === id) as { ok?: boolean; error?: { code?: string; message?: string } } | undefined;
+	assert.equal(byId(2)?.ok, true, "the first cancel answers ok");
+	assert.deepEqual(byId(3)?.error, { code: "unknown_login", message: "No such sign-in is running" }, "a second cancel of the ended flow answers unknown_login");
+	// The refusal never wedges the slot: the next begin is accepted.
+	lines.length = 0;
+	server.handleLine(JSON.stringify({ id: 4, verb: "begin", provider: KEY_PROVIDER, method: "api_key" }));
+	assert.equal((lines[0] as { ok?: boolean }).ok, true, "a begin after the refused cancel is accepted");
+});
+
+test("an answer after the flow ended is refused as unknown, and garbage is refused", async () => {
+	const lines: Record<string, unknown>[] = [];
+	const runtime = fakeRuntime({
+		login: () => new Promise(() => {}),
+	});
+	const server = new DesktopAuthHelperServer(runtime, (line) => lines.push(JSON.parse(line) as Record<string, unknown>));
+	server.handleLine(JSON.stringify({ id: 1, verb: "begin", provider: KEY_PROVIDER, method: "api_key" }));
+	server.handleLine(JSON.stringify({ id: 2, verb: "answer", loginId: "login-9", promptId: "prompt-1", value: "x" }));
+	server.handleLine("not json");
+	server.handleLine(JSON.stringify({ id: 3, verb: "frobnicate" }));
+	assert.equal((lines[1] as { ok?: boolean }).ok, false, "an unknown login is refused");
+	assert.equal((lines[2] as { id?: number }).id, undefined, "an unparseable line gets no answer");
+	assert.equal((lines[2] as { ok?: boolean }).ok, false, "an unknown verb is refused");
+});
 
 async function exited(child: ChildProcess, timeoutMs: number): Promise<void> {
 	if (child.exitCode !== null || child.signalCode !== null) return;
