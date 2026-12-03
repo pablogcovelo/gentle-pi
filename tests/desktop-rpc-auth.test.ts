@@ -23,10 +23,21 @@ import { DesktopAuthBridge } from "../lib/desktop-auth-service.ts";
 
 const SECRET = "sk-live-SECRET-VALUE";
 
-function fakeRegistry(options: { configured?: Record<string, { source: string; oauth?: boolean; label?: string }>; refresh?: () => Promise<{ aborted: boolean; errors: Map<string, Error> }> } = {}) {
+function fakeRegistry(options: { configured?: Record<string, { source: string; oauth?: boolean; label?: string }>; refresh?: () => Promise<{ aborted: boolean; errors: Map<string, Error> }>; providers?: Array<{ id: string; name?: string; auth?: { oauth?: unknown; apiKey?: unknown } }> | null } = {}) {
 	const configured = { ...(options.configured ?? {}) };
 	const calls = { refresh: [] as unknown[], secretReads: 0 };
+	// Pi's provider definitions: `auth.oauth` / `auth.apiKey` are what decide
+	// which sign-in methods a provider can offer. `null` models an older Pi that
+	// exposes no provider definitions at all.
+	const providers = options.providers === undefined
+		? [
+			{ id: "anthropic", name: "Anthropic", auth: { oauth: { isSubscription: true }, apiKey: {} } },
+			{ id: "openai-codex", name: "OpenAI Codex", auth: { oauth: {} } },
+			{ id: "groq", name: "Groq", auth: { apiKey: {} } },
+		]
+		: options.providers;
 	const registry = {
+		...(providers ? { getProviders: () => providers } : {}),
 		getAll: () => [
 			{ provider: "openai-codex", id: "gpt-5.6-terra" },
 			{ provider: "anthropic", id: "claude-luna" },
@@ -89,14 +100,18 @@ function harness(t: test.TestContext, registry: unknown) {
 
 // ---- Capabilities ----
 
-test("the Desktop transport advertises both methods once and no new event", async (t) => {
-	assert.deepEqual([...DESKTOP_AUTH_METHODS], ["get_auth_status", "reload_credentials"]);
-	assert.deepEqual([...DESKTOP_AUTH_EVENTS], []);
+test("the Desktop transport advertises both read methods once and no read event", async (t) => {
+	assert.deepEqual(
+		[...DESKTOP_AUTH_METHODS],
+		["get_auth_status", "reload_credentials", "begin_login", "answer_login", "cancel_login", "logout"],
+	);
 	const app = harness(t, fakeRegistry().registry);
 	await app.invoke("cap", "capabilities");
 	const data = app.last().data;
 	for (const method of DESKTOP_AUTH_METHODS) assert.equal(data.methods.filter((name: string) => name === method).length, 1);
-	assert.deepEqual(data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "session_state_changed", "review_mode_changed", "profile_binding_changed"]);
+	for (const event of DESKTOP_AUTH_EVENTS) assert.equal(data.events.filter((name: string) => name === event).length, 1);
+	const base = data.events.filter((name: string) => !(DESKTOP_AUTH_EVENTS as readonly string[]).includes(name));
+	assert.deepEqual(base, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "session_state_changed", "review_mode_changed", "profile_binding_changed"]);
 });
 
 // ---- get_auth_status ----
@@ -112,8 +127,8 @@ test("get_auth_status lists providers with configured, type, and source, and nev
 		ok: true,
 		data: {
 			providers: [
-				{ provider: "anthropic", displayName: "Anthropic", configured: true, type: "oauth", source: "stored" },
-				{ provider: "openai-codex", displayName: "OpenAI Codex", configured: true, type: "api_key", source: "models_json" },
+				{ provider: "anthropic", displayName: "Anthropic", configured: true, type: "oauth", source: "stored", methods: ["oauth", "api_key"] },
+				{ provider: "openai-codex", displayName: "OpenAI Codex", configured: true, type: "api_key", source: "models_json", methods: ["oauth"] },
 			],
 			truncated: false,
 		},
@@ -127,7 +142,41 @@ test("get_auth_status lists providers with configured, type, and source, and nev
 test("an unconfigured provider has no type and no source", async (t) => {
 	const app = harness(t, fakeRegistry().registry);
 	await app.invoke("auth-2", "get_auth_status");
-	assert.deepEqual(app.last().data.providers[0], { provider: "anthropic", displayName: "Anthropic", configured: false, type: null, source: null });
+	assert.deepEqual(app.last().data.providers[0], { provider: "anthropic", displayName: "Anthropic", configured: false, type: null, source: null, methods: ["oauth", "api_key"] });
+});
+
+test("each provider reports the sign-in methods Pi's definitions allow", async (t) => {
+	// About 9 providers accept an account and about 44 accept an API key, so a
+	// client must learn the supported set instead of offering both everywhere.
+	const app = harness(t, fakeRegistry().registry);
+	await app.invoke("auth-methods", "get_auth_status");
+	const byId = Object.fromEntries(app.last().data.providers.map((row: { provider: string }) => [row.provider, row]));
+	assert.deepEqual(byId.anthropic.methods, ["oauth", "api_key"]);
+	assert.deepEqual(byId["openai-codex"].methods, ["oauth"]);
+});
+
+test("a provider that only accepts an API key reports no account method", async (t) => {
+	const fake = fakeRegistry({ providers: [{ id: "groq", name: "Groq", auth: { apiKey: {} } }] });
+	// groq has models only when a model list says so; reuse the fake's model rows.
+	fake.registry.getAll = () => [{ provider: "groq", id: "llama-3.3-70b" }];
+	const app = harness(t, fake.registry);
+	await app.invoke("auth-groq", "get_auth_status");
+	assert.deepEqual(app.last().data.providers, [
+		{ provider: "groq", displayName: "groq", configured: false, type: null, source: null, methods: ["api_key"] },
+	]);
+});
+
+test("a registry with no provider definitions reports no methods instead of guessing", async (t) => {
+	const app = harness(t, fakeRegistry({ providers: null }).registry);
+	await app.invoke("auth-old", "get_auth_status");
+	assert.deepEqual(app.last().data.providers[0].methods, []);
+});
+
+test("a provider missing from the definitions reports no methods", async (t) => {
+	const app = harness(t, fakeRegistry({ providers: [{ id: "someone-else", auth: { oauth: {} } }] }).registry);
+	await app.invoke("auth-unknown", "get_auth_status");
+	assert.deepEqual(app.last().data.providers[0].methods, []);
+	assert.deepEqual(app.last().data.providers[0].configured, false);
 });
 
 test("get_auth_status rejects params and answers auth_unavailable without a registry", async (t) => {
@@ -155,7 +204,7 @@ test("reload_credentials refreshes the registry offline and answers the new stat
 	assert.equal(response.data.reloaded, true);
 	assert.equal(response.data.aborted, false);
 	assert.deepEqual(response.data.failedProviders, ["openai-codex"]);
-	assert.deepEqual(response.data.providers.find((row: { provider: string }) => row.provider === "anthropic"), { provider: "anthropic", displayName: "Anthropic", configured: true, type: "oauth", source: "stored" });
+	assert.deepEqual(response.data.providers.find((row: { provider: string }) => row.provider === "anthropic"), { provider: "anthropic", displayName: "Anthropic", configured: true, type: "oauth", source: "stored", methods: ["oauth", "api_key"] });
 	assert.equal(app.widgets.at(-1)!.includes("example.invalid"), false, "refresh error text never crosses");
 	assert.equal(fake.calls.secretReads, 0);
 });
@@ -223,12 +272,12 @@ test("an environment label never crosses and repeated reads never refresh", asyn
 	for (let i = 0; i < 3; i++) await app.invoke(`g${i}`, "get_auth_status");
 	assert.deepEqual(fake.calls.refresh, []);
 	assert.equal(app.widgets.some((line) => line.includes("ANTHROPIC_API_KEY")), false);
-	assert.deepEqual(app.last().data.providers[0], { provider: "anthropic", displayName: "Anthropic", configured: true, type: "api_key", source: "environment" });
+	assert.deepEqual(app.last().data.providers[0], { provider: "anthropic", displayName: "Anthropic", configured: true, type: "api_key", source: "environment", methods: ["oauth", "api_key"] });
 });
 
 test("an unknown source is null and a throwing display name falls back to the id", () => {
 	const result = projectAuthStatus({ getAll: () => [{ provider: "x" }], getProviderAuthStatus: () => ({ configured: true, source: "configured provider" }), getProviderDisplayName: () => { throw new Error("boom"); }, isUsingOAuth: () => false, refresh: async () => ({ aborted: false, errors: new Map() }) });
-	assert.deepEqual(result.providers, [{ provider: "x", displayName: "x", configured: true, type: "api_key", source: null }]);
+	assert.deepEqual(result.providers, [{ provider: "x", displayName: "x", configured: true, type: "api_key", source: null, methods: [] }]);
 });
 
 // ---- Native review advisories (review-00bf531659b82903) ----
