@@ -453,6 +453,381 @@ function helperSpawnOptions(): SpawnOptions {
 	};
 }
 
+export class DesktopAuthLoginBridge {
+	private host: DesktopLoginSessionRegistry | undefined;
+	private emit: Emit | undefined;
+	private child: HelperChild | undefined;
+	private flow: { loginId: string; provider: string } | undefined;
+	/** The idle countdown of the CURRENT helper, when it has no flow to serve. Unref'd:
+	 * the countdown never keeps a process alive by itself. */
+	private idleTimer: ReturnType<typeof setTimeout> | undefined;
+	/** Events raised while a request's answer is still unpublished; released behind its response frame by the extension's flush.
+	 *
+	 * The window belongs to the auth dispatch that OPENED it: `requestId` names
+	 * that dispatch and `settled` is set only when that same dispatch has decided
+	 * its outcome. A later request may repeat the id string, but it cannot repeat
+	 * the dispatch — one that the bridge never handled as the auth method settles
+	 * without opening or settling anything, so its flush finds the window here
+	 * unsettled and must leave it intact (see flushHeldAfterAnswer).
+	 */
+	private holding: { events: { event: string; data: Record<string, unknown> }[]; provider: string; requestId?: string; settled?: boolean; ended?: boolean; announced?: string; kind: "begin" | "answer" | "cancel" } | undefined;
+	/** Begins parked on another auth turn's wire window (see begin). Each is woken
+	 * by every holding mutation, and each re-checks the holding when it runs. */
+	private readonly windowWaiters = new Set<() => void>();
+	private readonly options: { spawn?: DesktopAuthLoginOptions["spawn"]; helperTimeoutMs: number };
+
+	constructor(options: DesktopAuthLoginOptions = {}) {
+		this.options = { helperTimeoutMs: DEFAULT_HELPER_TIMEOUT_MS, ...options };
+	}
+
+	/** Bound context comes from the command handler; `emit` from the router. */
+	attach(context: unknown, emit: Emit): void {
+		this.host = loginRegistry(context);
+		this.emit = emit;
+	}
+
+ reset(): void {
+		// A reset has no request in flight that could still answer: held events are
+		// dropped here, never leaked into a later session's flow.
+		this.holding = undefined;
+		this.wakeWindowWaiters();
+		this.cancelFlow("session_changed");
+		this.host = undefined;
+		this.emit = undefined;
+		// A session switch (or an explicit reset) is the one place the helper is
+		// killed outright: its runtime belongs to the ended session.
+		void this.stopHelper();
+	}
+
+	/** Aborts the active flow and kills the helper without publishing, for shutdown. */
+	dispose(): void {
+		this.holding = undefined;
+		this.wakeWindowWaiters();
+		this.cancelFlow(undefined);
+		void this.stopHelper();
+	}
+
+	/**
+	 * Runs synchronously while an answer line is dispatched, before its request
+	 * promise settles: the `begin` answer registers the flow and marks the wire
+	 * HERE, so no event that shares its moment — or any later one — can reach the
+	 * wire ahead of it. This is the bridge's half of the ordering guarantee, and
+	 * it never waits for a turn.
+	 */
+	private onHelperReply(child: HelperChild, reply: HelperReply, tag?: unknown): void {
+		// The registration belongs to the begin that opened the window: only a reply
+		// carrying THAT request's tag may register, and it takes the provider from
+		// its own window — never from whatever slot is current.
+		if (!reply.ok || tag === undefined || tag !== this.holding) return;
+		const holding = this.holding!;
+		if (this.flow) return;
+		const loginId = (reply.data as { loginId?: unknown } | undefined)?.loginId;
+		if (typeof loginId !== "string") return;
+		// The announcement is the child's, not just the slot's: from here on, an
+		// event of THIS child may only name the loginId its own begin answer
+		// carried — even after the flow was cancelled or ended and the slot
+		// cleared, its terminal event still belongs to the announced flow.
+		child.announced.set(loginId, holding.provider);
+		// A begin that re-announces a loginId THIS child already ended — the same
+		// warm helper now serving another flow under a name it handed out before —
+		// starts a NEW flow under that name: the old flow's post-terminal gate
+		// (child.ended) must not swallow the new flow's events. The gate still
+		// holds for every loginId no begin has re-announced, which is the case it
+		// was built for (a helper that keeps emitting after a flow's terminal).
+		child.ended.delete(loginId);
+		// The announcement is recorded on the window independent of the live slot:
+		// the begin's continuation reads it from there, so a terminal event that
+		// shared the answer's burst — it clears `flow` before the continuation runs
+		// — cannot make a settled outcome look abandoned.
+		holding.announced = loginId;
+		// A terminal event in the same burst already ended the flow: the slot stays
+		// empty, and the held terminal publishes behind the response frame. A live
+		// flow registers as always.
+		if (!holding.ended) this.flow = { loginId, provider: holding.provider };
+		// The marker is the begin answer's own position on the wire, published from
+		// the reply line itself — it is the response frame's twin, not a flow event,
+		// so it does not queue behind the holding it opens (the shipped extension
+		// filters the `begin_login` name off the wire; only a recorder seam sees it).
+		this.publish("begin_login", { loginId }, { beginMarker: true });
+	}
+
+	private startHelper(): HelperChild | undefined {
+		// Any helper acquisition is activity: the idle countdown restarts from the
+		// gesture that asked for it.
+		this.disarmIdleRetire();
+		// A warm, usable helper is reused as-is — across terminal events, flows and
+		// cancels — so a gesture that follows one pays no cold start. Only a child
+		// that has exited (crashed, killed, idled out) or one whose stdin was ended
+		// (retired, wedged, torn down) is replaced.
+		if (this.child && !this.child.exited && !this.child.retired) return this.child;
+		let child: ChildProcess;
+		try {
+			const spawn = this.options.spawn ?? defaultSpawn;
+			child = spawn(process.execPath, ["--experimental-strip-types", helperEntry()], helperSpawnOptions());
+		} catch {
+			return undefined;
+		}
+		const helper = new HelperChild(
+			child,
+			this.options.helperTimeoutMs,
+			(event, data) => this.onHelperEvent(helper, event, data),
+			() => {
+				// Only the current child retires the bridge state; a killed predecessor must not.
+				if (this.child === helper) this.onHelperExit();
+			},
+			(reply, tag) => this.onHelperReply(helper, reply, tag),
+			() => {
+				// Only the current child's deadline can stop the bridge state.
+				if (this.child === helper) this.onHelperTimeout(helper);
+			},
+		);
+		this.child = helper;
+		return helper;
+	}
+
+	/** Resolves once the holding holds no non-begin window: the wake is any holding
+	 * mutation — the owning flush's release (or drop), a reset, an exit, or a
+	 * later window replacing the one the waiter saw. Answers false on the helper
+	 * answer deadline, so a begin parked on a window that never releases answers
+	 * auth_busy instead of hanging. */
+	private async waitForWindowRelease(): Promise<boolean> {
+		const deadline = Date.now() + this.options.helperTimeoutMs;
+		for (;;) {
+			const holding = this.holding;
+			if (!holding) return true;
+			if (holding.kind === "begin") return false;
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) return false;
+			await new Promise<void>((resolve) => {
+				let waiter: () => void = () => {};
+				const timer = setTimeout(() => {
+					this.windowWaiters.delete(waiter);
+					resolve();
+				}, remaining);
+				waiter = () => {
+					clearTimeout(timer);
+					this.windowWaiters.delete(waiter);
+					resolve();
+				};
+				this.windowWaiters.add(waiter);
+			});
+		}
+	}
+
+	/** Every holding mutation wakes the window waiters: a cleared, released or
+	 * replaced window all change what a parked begin must do next. */
+	private wakeWindowWaiters(): void {
+		for (const waiter of [...this.windowWaiters]) waiter();
+	}
+
+	/** Marks a holding window as having held ITS OWN flow's terminal event, so the
+	 * flush behind the response retires the now-idle helper. A terminal for a
+	 * DIFFERENT loginId — the superseded flow's cancellation, which shares a
+	 * superseding begin's burst and arrives before that begin's answer — must not
+	 * mark the window: the new flow it is about to announce is still alive. */
+	private markHoldingEnded(held: NonNullable<DesktopAuthLoginBridge["holding"]>, loginId: string): void {
+		if (held.announced === loginId) held.ended = true;
+	}
+
+	private onHelperEvent(child: HelperChild, event: string, data: Record<string, unknown>): void {
+		if (!HELPER_EVENTS.has(event)) return;
+		// Only the current child speaks. A replaced, retired-to-death or stopped
+		// helper's leftovers — buffered lines included — are not events of any flow
+		// the client knows; this is what makes a dead flow's late event impossible
+		// (see onHelperTimeout), whatever the child already had in flight.
+		if (child !== this.child) return;
+		// Only the announced flow's events cross: an event is dropped unless it
+		// names a loginId THIS child announced with its own begin answer — and one
+		// it never announced is a ghost flow, dropped here, never invented, never
+		// forwarded. (Events already held were gated the same way when they
+		// arrived; the flush publishes them with the same announced identity.)
+		const loginId = typeof data.loginId === "string" ? data.loginId : undefined;
+		if (loginId === undefined || !child.announced.has(loginId)) return;
+		// The event's identity is the ANNOUNCED flow's, taken from the begin answer
+		// this child wrote — never from the frame: a hostile helper cannot use a
+		// provider field to carry its own text outward.
+		const identity = { loginId, provider: child.announced.get(loginId) };
+		// After a flow's terminal frame, nothing more of that loginId crosses, even
+		// from the same child: the shipped helper suppresses its own post-terminal
+		// events, but the bridge must not depend on that.
+		if (child.ended.has(loginId)) return;
+		if (TERMINAL_EVENTS.has(event)) {
+			child.ended.add(loginId);
+			// A terminal event ends the flow: a later answer is `unknown_login`, and
+			// the helper has nothing left to do, so it is retired behind the event.
+			this.flow = undefined;
+			const held = this.holding;
+			if (event === "login_complete" && this.host) {
+				// The helper's runtime wrote the credential; the session's own registry
+				// still answers from its pre-sign-in snapshot until something refreshes
+				// it. Refresh it offline — the same call `reload_credentials` makes — so
+				// a subsequent `get_auth_status` agrees with this event, and publish the
+				// event only once that refresh has settled: "the same projection
+				// `get_auth_status` answers" must be true the moment the client sees it.
+				// The helper is NOT retired here (it never is on a terminal event): it
+				// stays warm for the session's next gesture, and its idle countdown
+				// starts at the flush behind this response frame.
+				if (held) this.markHoldingEnded(held, loginId);
+				else this.updateIdleRetire();
+				this.host.refresh({ allowNetwork: false })
+					.catch(() => undefined)
+					.then(() => this.publish(event, data, { identity }));
+				return;
+			}
+			this.publish(event, data, { identity });
+			if (held) this.markHoldingEnded(held, loginId);
+			else this.updateIdleRetire();
+			return;
+		}
+		this.publish(event, data, { identity });
+	}
+
+	/**
+	 * A helper answer missed its deadline. When no flow is registered this was a
+	 * `begin` (or a `logout`): the flow the helper was starting was never
+	 * announced to the client, so it is dead and no event of it may ever be
+	 * published. Of the two ways to make that guarantee — kill the helper, or
+	 * mark its flow abandoned — this picks KILLING, because a helper that misses
+	 * the begin deadline can never serve the client again (no flow was ever
+	 * registered, so every later answer and cancel is `unknown_login`); the slot
+	 * must not stay wedged for the session. The kill alone would not make the late event
+	 * impossible — a dying child can still drain buffered stdout lines — so the
+	 * bridge publishes only from the current child (see onHelperEvent): the
+	 * moment `stopHelper` detaches this child, everything it had in flight is
+	 * dropped with it. A deadline miss on an answer or cancel leaves the
+	 * announced flow live and keeps publishing its events.
+	 */
+	private onHelperTimeout(child: HelperChild): void {
+		if (this.child !== child || this.flow) return;
+		void this.stopHelper();
+	}
+
+	/** Ends an idle helper's stdin so it settles its credential writes and exits on its own;
+	 * a later gesture spawns a fresh helper. The graceful counterpart of `stopHelper`'s kill. */
+	private async retireHelper(): Promise<void> {
+		this.disarmIdleRetire();
+		this.child?.retire();
+	}
+
+	/** Rearms the idle countdown from scratch: disarm, then — when the CURRENT
+	 * helper is alive, reusable and has no flow to serve — arm it for
+	 * HELPER_IDLE_RETIRE_MS. Every end of activity calls this, so the countdown
+	 * always measures idleness from the last gesture, never from an earlier one.
+	 * Unref'd: the countdown is a cleanup, never a reason for a process to stay
+	 * alive.
+	 */
+	private updateIdleRetire(): void {
+		this.disarmIdleRetire();
+		const child = this.child;
+		if (!child || child.exited || child.retired || this.flow) return;
+		this.idleTimer = setTimeout(() => {
+			this.idleTimer = undefined;
+			// A flow opened between arm and fire, or a replaced child, is not idle.
+			if (this.child === child && !child.exited && !child.retired && !this.flow) void this.retireHelper();
+		}, HELPER_IDLE_RETIRE_MS);
+		this.idleTimer.unref?.();
+	}
+
+	/** Cancels a pending idle countdown, if any. */
+	private disarmIdleRetire(): void {
+		if (this.idleTimer === undefined) return;
+		clearTimeout(this.idleTimer);
+		this.idleTimer = undefined;
+	}
+
+	private onHelperExit(): void {
+		this.child = undefined;
+		this.disarmIdleRetire();
+		const flow = this.flow;
+		this.flow = undefined;
+		if (!flow) {
+			// No flow was ever announced: held events belong to no flow the client
+			// knows, so they are dropped, and the request's own error response is
+			// what the client sees.
+			this.holding = undefined;
+			return;
+		}
+		// The flow died with the helper; the closed code, never a raw exit reason.
+		const failure = { event: "login_failed", data: { loginId: flow.loginId, provider: flow.provider, code: "internal_error", message: failureMessage("internal_error") } };
+		if (this.holding) {
+			// A request is still in flight whose answer this death shares its moment
+			// with: the failure queues behind that request's response frame (see
+			// publish) instead of jumping it on the wire.
+			this.holding.events.push(failure);
+			return;
+		}
+		this.publish(failure.event, failure.data);
+	}
+
+	private cancelFlow(reason: "user" | "session_changed" | undefined): void {
+		const flow = this.flow;
+		this.flow = undefined;
+		if (!flow || !reason) return;
+		this.publish("login_cancelled", { loginId: flow.loginId, provider: flow.provider, reason });
+	}
+
+	private async stopHelper(): Promise<void> {
+		this.disarmIdleRetire();
+		const child = this.child;
+		this.child = undefined;
+		if (!child) return;
+		await child.kill();
+	}
+
+	/**
+	 * THE one outward publish. Every path that puts anything event-shaped on the
+	 * wire — a helper event, a terminal event, the exit failure, the
+	 * session-change cancellation — goes through here and only here, and the
+	 * holding window is honoured unconditionally: with a request holding, an
+	 * event queues behind that request's response frame in arrival order; with
+	 * no request in flight, it publishes at once. The ordering rule lives in
+	 * this one place instead of being repeated per caller, so no path — exit,
+	 * timeout, cancel, terminal — can reach `emit` around it.
+	 *
+	 * The single exception is the begin answer's own marker (see
+	 * onHelperReply): it IS that answer's position, not a flow event, so it
+	 * publishes at reply time and never queues.
+	 */
+	/**
+	 * The projection's own derivation — provider id to the sign-in methods its
+	 * definition allows, the same map `get_auth_status` answers — built from this
+	 * session's registry. Undefined when no registry is attached or its read
+	 * fails; the row sanitiser then keeps the vocabulary filter alone.
+	 */
+	private providerDerivation(): Map<string, DesktopAuthMethod[]> | undefined {
+		if (!this.host) return undefined;
+		try {
+			return new Map(projectAuthStatus(this.host).providers.map((row) => [row.provider, row.methods]));
+		} catch {
+			return undefined;
+		}
+	}
+
+	private publish(event: string, data: Record<string, unknown>, options: { beginMarker?: boolean; identity?: { loginId: string; provider: string } } = {}): void {
+		// The one event-payload gate: a failure frame is closed-worded here, before
+		// it is held or emitted, so every path that publishes one is covered, and a
+		// completion carries only the fields the `get_auth_status` read path exposes.
+		// Every terminal frame also takes its identity from the announced flow: no
+		// event may carry a `loginId` or `provider` the helper chose for itself.
+		// A completion's rows are validated against the projection's own
+		// derivation for this session's registry — the same methods map
+		// `get_auth_status` answers — so a row cannot claim a method its own
+		// definition refuses. Computed only when a completion publishes.
+		const payload = gateEventPayload(event, data, options.identity, event === "login_complete" ? this.providerDerivation() : undefined);
+		const holding = this.holding;
+		if (holding && !options.beginMarker) {
+			holding.events.push({ event, data: payload });
+			return;
+		}
+		// Transport failures are never retried as a second response; an emit that
+		// throws inside a stdout handler must not crash the session either.
+		try {
+			this.emit?.(event, payload);
+		} catch {
+			/* dropped */
+		}
+	}
+}
 
 /**
  * The failure codes a `login_failed` may carry. A `cancelled` flow travels as
