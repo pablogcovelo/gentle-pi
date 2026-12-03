@@ -55,6 +55,7 @@ import { DesktopBackgroundSubagentsBridge } from "../lib/desktop-background-suba
 import { DESKTOP_PROFILE_BINDING_EVENTS, DESKTOP_PROFILE_BINDING_METHODS, DesktopProfileBindingBridge } from "../lib/desktop-rpc-profile-binding.ts";
 import { DESKTOP_AUTH_EVENTS, DESKTOP_AUTH_METHODS } from "../lib/desktop-rpc-auth.ts";
 import { DesktopAuthBridge } from "../lib/desktop-auth-service.ts";
+import { DesktopAuthLoginBridge, withDeclaredProviderMethods, type DesktopAuthLoginOptions } from "../lib/desktop-auth-login.ts";
 import { isInteractiveRpcHost } from "../lib/rpc-host.ts";
 import type { DesktopChangeTimers, DesktopDirectoryWatch } from "../lib/desktop-rpc-config-watch.ts";
 
@@ -67,6 +68,10 @@ export interface DesktopRpcExtensionOptions {
 	updateTimeoutMs?: number;
 	/** Test seam for `list_agent_definitions`; production uses the session's discovery roots. */
 	agentDefinitionsLocation?: AgentDefinitionsLocationFactory;
+	/** Test seam for the sign-in helper spawn; production spawns the real helper beside the running Pi. */
+	authLoginSpawn?: DesktopAuthLoginOptions["spawn"];
+	/** Test seam for the sign-in helper's answer deadline; production uses the bridge's default. */
+	authLoginTimeoutMs?: number;
 }
 
 function publisher(ctx: ExtensionContext): DesktopRpcPublish {
@@ -148,6 +153,10 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 	const commands = new DesktopCommandsBridge(pi);
 	const packageStatus = new DesktopStatusBridge(pi);
 	const auth = new DesktopAuthBridge();
+	const authLoginOptions: DesktopAuthLoginOptions = {};
+	if (options.authLoginSpawn !== undefined) authLoginOptions.spawn = options.authLoginSpawn;
+	if (options.authLoginTimeoutMs !== undefined) authLoginOptions.helperTimeoutMs = options.authLoginTimeoutMs;
+	const authLogins = new DesktopAuthLoginBridge(authLoginOptions);
 	const profileBinding = new DesktopProfileBindingBridge(pi);
 	const backgroundSubagents = new DesktopBackgroundSubagentsBridge(pi);
 	const agentDefinitions = new DesktopAgentDefinitionsBridge(options.agentDefinitionsLocation === undefined ? {} : { location: options.agentDefinitionsLocation });
@@ -212,6 +221,8 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 			if (statusOutcome !== undefined) return statusOutcome;
 			const authOutcome = await auth.handle(method, params);
 			if (authOutcome !== undefined) return authOutcome;
+			const authLoginOutcome = await authLogins.handle(method, params, requestId ?? undefined);
+			if (authLoginOutcome !== undefined) return authLoginOutcome;
 			const backgroundOutcome = await backgroundSubagents.handle(method, params, backgroundGeneration);
 			if (backgroundOutcome !== undefined) return backgroundOutcome;
 			return updates.handle(method, params);
@@ -257,6 +268,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		backgroundSubagents.reset();
 		profileBinding.reset();
 		auth.reset();
+		authLogins.reset();
 		router.stop();
 		activePublish = undefined;
 		retiredPublish = undefined;
@@ -342,6 +354,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		backgroundSubagents.reset();
 		profileBinding.reset();
 		auth.reset();
+		authLogins.reset();
 		router.stop();
 	});
 
@@ -379,8 +392,20 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 			packageStatus.attach(ctx);
 			backgroundSubagents.attach(ctx);
 			profileBinding.attach(ctx);
-			auth.attach(ctx);
-			dispatchingRequestId = desktopRequestId(args);
+			// The credential-status bridge derives each provider's declared sign-in
+			// methods from the registry's own definitions, so the shared context is
+			// the enriched one.
+			const authContext = withDeclaredProviderMethods(ctx) as typeof ctx;
+			auth.attach(authContext);
+			authLogins.attach(authContext, (event, data) => {
+				// The bridge marks the begin answer on its own channel so its
+				// answer-before-events ordering stays observable; the router already
+				// settles that answer as the response frame, so the marker is not
+				// published again as an event.
+				if (event !== "begin_login") router.emit(event, data);
+			});
+			const requestId = desktopRequestId(args);
+			dispatchingRequestId = requestId;
 			let pending: void | Promise<void>;
 			try {
 				pending = router.handle(args);
@@ -388,6 +413,13 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 				dispatchingRequestId = null;
 			}
 			await pending;
+			// The router settled this request's response frame by now (or refused it
+			// before any domain ran): only here may the sign-in bridge publish the
+			// events it held behind that response, in the order the helper raised
+			// them. Flushing after the await — never inside the domain — is what
+			// keeps answer-before-events true on the real wire
+			// (lib/desktop-auth-login.ts, flushHeldAfterAnswer).
+			authLogins.flushHeldAfterAnswer(requestId ?? undefined);
 		},
 	});
 }
