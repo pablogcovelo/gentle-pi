@@ -508,6 +508,119 @@ export class DesktopAuthLoginBridge {
 	}
 
 	/**
+	 * One request in, at most one outcome out. The event-producing methods open a
+	 * holding window for the events their answer shares its moment with (see
+	 * `begin`, `answer`, `cancel`); `requestId` ties that window to the
+	 * dispatching request, so only the request that owns it can release it. The
+	 * release itself is the extension's `flushHeldAfterAnswer`, after the router
+	 * settled the response frame — the bridge never releases on its own, because
+	 * its outcome promise cannot tell which turn the response frame settles in.
+	 * Unknown methods answer `undefined` so the router falls through.
+	 */
+	handle(method: string, params: Record<string, unknown>, requestId?: string): Promise<DesktopRpcOutcome | undefined> | undefined {
+		if (method === "begin_login") return this.begin(params, requestId);
+		if (method === "answer_login") return this.answer(params, requestId);
+		if (method === "cancel_login") return this.cancel(params, requestId);
+		if (method === "logout") return this.logout(params);
+		return undefined;
+	}
+
+	private async begin(params: Record<string, unknown>, requestId?: string): Promise<DesktopRpcOutcome> {
+		const { provider, method } = params;
+		if (typeof provider !== "string" || !PROVIDER_ID.test(provider)) return { ok: false, error: INVALID_BEGIN_LOGIN };
+		if (typeof method !== "string" || !METHODS.has(method)) return { ok: false, error: INVALID_BEGIN_LOGIN };
+		if (Object.keys(params).length !== 2) return { ok: false, error: INVALID_BEGIN_LOGIN };
+		// A begin while a flow is ALREADY OPEN supersedes it instead of being
+		// refused: the shipped helper's own begin cancels the running flow first
+		// (its login_cancelled carries reason "superseded") and then starts the new
+		// one, so the bridge simply forwards the request and answers the new
+		// loginId. The old flow's terminal event crosses in the same burst as the
+		// answer and is held behind this response frame — the client sees the old
+		// flow's death before the new flow's first question. The user's wedging
+		// failure mode was the old refusal: with no flow the dialog could close and
+		// lose the loginId, and every begin after that answered auth_busy forever.
+		//
+		// The ONE auth_busy that remains is a begin racing ANOTHER BEGIN's wire
+		// window: its holding window is open but no flow was announced yet, so
+		// there is nothing to supersede, and the wire-ordering window is single — a
+		// concurrent begin cannot open its own without destroying the first one's
+		// held events. This is not stale local state: it exists only from the
+		// in-flight begin's dispatch to the flush behind its answer, and it clears
+		// by itself then, so it can never wedge. A begin refused here also never
+		// opens a window and never touches the live one, so the in-flight request's
+		// holding and registration stay its own.
+		//
+		// A begin that instead races a CANCEL or ANSWER turn's window is NOT
+		// refused: the screen's Cancel closes the dialog and sign-in restarts at
+		// once, before the cancel's response frame has settled — that window is
+		// not an in-flight begin, it is another turn's release window, and it
+		// clears by itself behind that turn's own response frame
+		// (flushHeldAfterAnswer). Such a begin WAITS for the release instead
+		// (bounded by the helper answer deadline; a wait that outlives it still
+		// answers auth_busy rather than hanging), opening no window and touching no
+		// flow while it waits. A begin-kind window opening under it — another begin
+		// won the race — falls back to the refusal above, so a begin-vs-begin race
+		// keeps its closed answer whichever dispatch checked first.
+		while (this.holding) {
+			if (this.holding.kind === "begin") return { ok: false, error: AUTH_BUSY };
+			if (!(await this.waitForWindowRelease())) return { ok: false, error: AUTH_BUSY };
+		}
+		// The registry is read AFTER the wait, never before: a session reset while
+		// a begin was parked on a release window must leave the begin answering
+		// auth_unavailable against the detached session, not starting a sign-in on
+		// a captured, stale registry.
+		const registry = this.host;
+		if (!registry) return { ok: false, error: AUTH_UNAVAILABLE };
+		// Capability reporting stays real even when the helper cannot start: the
+		// session's own provider definitions decide, before any spawn.
+		let supported: { providers: { provider: string; methods: string[] }[] };
+		try {
+			supported = projectAuthStatus(registry);
+		} catch {
+			return { ok: false, error: AUTH_UNAVAILABLE };
+		}
+		const row = supported.providers.find((entry) => entry.provider === provider);
+		if (!row) return { ok: false, error: UNKNOWN_PROVIDER };
+		if (!row.methods.includes(method as "oauth" | "api_key")) return { ok: false, error: METHOD_UNAVAILABLE };
+		const child = this.startHelper();
+		if (!child) return { ok: false, error: AUTH_UNAVAILABLE };
+		// Begin-then-events: the helper writes the answer before its first prompt
+		// event, and the proxy holds anything that arrives until this answer has
+		// been published on the wire.
+		this.holding = { events: [], provider, requestId, kind: "begin" };
+		const held = this.holding;
+		// The window travels with the request: the helper's answer carries it back
+		// as the reply's tag, so the registration below belongs to THIS begin even
+		// if some other request's window were current at dispatch time.
+		const response = await child.request("begin", { provider, method }, held);
+		const loginId = (response.data as { loginId?: unknown } | undefined)?.loginId;
+		// The answer line registered the flow synchronously (onHelperReply); the
+		// outcome is decided from that registration, never from a later turn. The
+		// registration is recorded on the window itself (`announced`), so a terminal
+		// event that shared the answer's burst — it clears `flow` before this
+		// continuation runs — cannot make a settled outcome look abandoned.
+		if (response.ok && typeof loginId === "string" && (this.flow?.loginId === loginId || held.announced === loginId)) {
+			// This dispatch decided its outcome: from here its response frame is the
+			// next thing the router publishes, and only a flush issued after THAT
+			// frame may release the window (flushHeldAfterAnswer).
+			held.settled = true;
+			// A live flow keeps the helper busy; the idle countdown is (re)armed at
+			// the flow's end, never here.
+			return { ok: true, data: { loginId } };
+		}
+		// A failed or abandoned begin announced nothing: the flow it was starting
+		// never reached the wire, so its window is DROPPED, never released — no
+		// event the helper buffered for it may trail the error frame (B2). The
+		// helper stays warm; its idle countdown restarts from this failed gesture.
+		if (this.holding === held) {
+			this.holding = undefined;
+			this.wakeWindowWaiters();
+		}
+		this.updateIdleRetire();
+		return { ok: false, error: closedHelperError(response) };
+	}
+
+	/**
 	 * Runs synchronously while an answer line is dispatched, before its request
 	 * promise settles: the `begin` answer registers the flow and marks the wire
 	 * HERE, so no event that shares its moment — or any later one — can reach the
@@ -549,6 +662,140 @@ export class DesktopAuthLoginBridge {
 		// so it does not queue behind the holding it opens (the shipped extension
 		// filters the `begin_login` name off the wire; only a recorder seam sees it).
 		this.publish("begin_login", { loginId }, { beginMarker: true });
+	}
+
+	/**
+	 * Publishes everything one request's answer held back, in arrival order; a
+	 * terminal event among them ends the helper too. The extension calls this
+	 * AFTER the router settled that request's response frame, so a held event can
+	 * never precede its response on the wire.
+	 *
+	 * The release is tied to the dispatch that OPENED the window, not to the id
+	 * string alone: a flush is honoured only when it names that request AND that
+	 * same auth dispatch has settled its outcome. A request the bridge never
+	 * handled as the auth dispatch — refused by the router, rejected before
+	 * dispatch, or answered by another slice — settles without opening anything,
+	 * so its flush (however often the id string is repeated) finds the window
+	 * unsettled and leaves it intact for its own request; and once the owning
+	 * flush ran, the window is gone, so every later flush is a no-op.
+	 *
+	 * The release runs with the holding already cleared, so every event below
+	 * publishes through the choke point's no-request path — the same single rule
+	 * every other outward publish obeys.
+	 */
+	flushHeldAfterAnswer(requestId: string | undefined): void {
+		const held = this.holding;
+		if (!held || held.requestId !== requestId || held.settled !== true) return;
+		this.holding = undefined;
+		this.wakeWindowWaiters();
+		for (const event of held.events) this.publish(event.event, event.data);
+		// The helper is never retired here — it stays warm for the session's next
+		// gesture. This only (re)arms its idle countdown, which itself does nothing
+		// while a flow is alive: a superseding begin's window holds the OLD flow's
+		// terminal first, but the new flow registers before the flush runs, and the
+		// helper still owns that live flow.
+		this.updateIdleRetire();
+	}
+
+	private answer(params: Record<string, unknown>, requestId?: string): Promise<DesktopRpcOutcome> {
+		const { loginId, promptId, value, cancelled } = params;
+		if (typeof loginId !== "string" || typeof promptId !== "string") return Promise.resolve({ ok: false, error: INVALID_ANSWER_LOGIN });
+		// Every sibling rejects unknown keys; an answer carries a value or a refusal, never both.
+		if (Object.keys(params).some((key) => !ANSWER_KEYS.has(key))) return Promise.resolve({ ok: false, error: INVALID_ANSWER_LOGIN });
+		if (cancelled !== undefined && cancelled !== true) return Promise.resolve({ ok: false, error: INVALID_ANSWER_LOGIN });
+		if ((value === undefined) === (cancelled === undefined)) return Promise.resolve({ ok: false, error: INVALID_ANSWER_LOGIN });
+		if (value !== undefined && typeof value !== "string") return Promise.resolve({ ok: false, error: INVALID_ANSWER_LOGIN });
+		const flow = this.flow;
+		if (!flow || flow.loginId !== loginId) return Promise.resolve({ ok: false, error: UNKNOWN_LOGIN });
+		const child = this.child;
+		if (!child) {
+			this.flow = undefined;
+			return Promise.resolve({ ok: false, error: UNKNOWN_LOGIN });
+		}
+		// The answer's own events (a completion among them) are held behind its
+		// response frame, whatever chunk they arrive in. `announced` names the flow
+		// this window acts on, so a terminal it holds is known to be the window's
+		// own flow's death (the idle rearm at flush time).
+		this.holding = { events: [], provider: flow.provider, requestId, announced: flow.loginId, kind: "answer" };
+		this.wakeWindowWaiters();
+		const held = this.holding;
+		const forwarded = value === undefined ? { loginId, promptId, cancelled: true } : { loginId, promptId, value };
+		return child.request("answer", forwarded).then((response) => {
+			// The flow was announced before this dispatch opened the window, so even
+			// a failed answer's window is released behind its own error frame, never
+			// dropped: the flow's death still has to be told.
+			held.settled = true;
+			// If the answer's own burst ended the flow (a completion), the terminal
+			// path or the flush below rearms the idle countdown; a still-live flow
+			// keeps the helper busy and the countdown disarmed.
+			if (!response.ok) {
+				this.updateIdleRetire();
+				return { ok: false, error: closedHelperError(response) };
+			}
+			this.updateIdleRetire();
+			return { ok: true, data: { accepted: true } };
+		});
+	}
+
+	private async cancel(params: Record<string, unknown>, requestId?: string): Promise<DesktopRpcOutcome> {
+		const { loginId } = params;
+		if (typeof loginId !== "string" || Object.keys(params).length !== 1) return { ok: false, error: INVALID_CANCEL_LOGIN };
+		const flow = this.flow;
+		if (!flow || flow.loginId !== loginId) return { ok: false, error: UNKNOWN_LOGIN };
+		const child = this.child;
+		if (!child) {
+			this.flow = undefined;
+			return { ok: false, error: UNKNOWN_LOGIN };
+		}
+		// The user's cancellation event follows the cancel response, whatever
+		// chunk it arrives in. `announced` names the flow this window acts on (see
+		// the answer path).
+		this.holding = { events: [], provider: flow.provider, requestId, announced: flow.loginId, kind: "cancel" };
+		this.wakeWindowWaiters();
+		const held = this.holding;
+		const response = await child.request("cancel", { loginId });
+		this.flow = undefined;
+		// Same rule as the answer: the flow was announced, so its window is
+		// released behind this dispatch's own frame whatever the outcome.
+		held.settled = true;
+		// The flow is gone and the helper has nothing left to do: the idle
+		// countdown starts here (the flush behind the response releases the
+		// window and rearms it the same way). The helper itself stays warm —
+		// the owner's cancel-then-begin-again must not pay a cold start.
+		this.updateIdleRetire();
+		if (!response.ok) return { ok: false, error: closedHelperError(response) };
+		return { ok: true, data: { cancelled: true } };
+	}
+
+	private async logout(params: Record<string, unknown>): Promise<DesktopRpcOutcome> {
+		const { provider } = params;
+		if (typeof provider !== "string" || !PROVIDER_ID.test(provider) || Object.keys(params).length !== 1) {
+			return { ok: false, error: INVALID_LOGOUT };
+		}
+		if (!this.host) return { ok: false, error: AUTH_UNAVAILABLE };
+		const child = this.startHelper();
+		if (!child) return { ok: false, error: AUTH_UNAVAILABLE };
+		const response = await child.request("logout", { provider });
+		if (!response.ok) return { ok: false, error: closedHelperError(response) };
+		const data = response.data;
+		if (!(data && typeof data === "object" && "providers" in (data as Record<string, unknown>))) {
+			return { ok: false, error: AUTH_UNAVAILABLE };
+		}
+		// The helper's runtime removed the credential; the session's own registry
+		// still answers from its pre-sign-out snapshot. Refresh it offline — the
+		// same call `login_complete` makes — BEFORE the answer publishes, so a
+		// status read issued right after this answer agrees with it.
+		await this.host.refresh({ allowNetwork: false }).catch(() => undefined);
+		// The answer is the same projection `get_auth_status` answers — only
+		// `{providers, truncated}`, every row allowlisted — never the helper's
+		// raw payload: a frame stuffed with a token, a status `label` or a
+		// provider-shaped url loses the extras here. The identity is the empty
+		// one: this answer carries no flow, so nothing rides `loginId`/`provider`
+		// out either.
+		// The logout gesture also restarts the helper's idle countdown: this was
+		// its last work for now.
+		this.updateIdleRetire();
+		return { ok: true, data: sanitizeLoginComplete(data as Record<string, unknown>, {}) };
 	}
 
 	private startHelper(): HelperChild | undefined {
