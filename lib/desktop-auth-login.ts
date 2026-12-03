@@ -179,3 +179,222 @@ type Emit = (event: string, data: Record<string, unknown>) => void;
  */
 type PendingRequest = { resolve: (reply: HelperReply) => void; timer: ReturnType<typeof setTimeout>; tag?: unknown };
 
+
+/**
+ * The failure codes a `login_failed` may carry. A `cancelled` flow travels as
+ * `login_cancelled`, never as a failure, so it is outside this set.
+ */
+const FAILURE_CODES: ReadonlySet<Exclude<DesktopLoginFailure, "cancelled">> = new Set(["denied", "exchange_failed", "unsupported_method", "internal_error"]);
+
+/**
+ * The only keys a `login_failed` payload may carry. A helper frame stuffed with
+ * anything else — urls, link rows, detail blobs — loses the extras here: the
+ * payload is allowlisted, never spread through.
+ */
+/** The fields of one `login_complete` provider row the `get_auth_status` read path exposes; anything else a helper stuffed into the row is dropped here, never forwarded. */
+const COMPLETE_ROW_KEYS: readonly string[] = ["provider", "displayName", "configured", "type", "source", "methods"];
+
+/** The source values the `get_auth_status` read path may answer; anything else it scrubs to `null`. */
+const COMPLETE_SOURCES: ReadonlySet<string> = new Set(["stored", "runtime", "environment", "models_json", "extension"]);
+
+/** One row of a `login_complete` payload, allowlisted to the read path's own shape. */
+function sanitizeCompleteRow(row: Record<string, unknown>, derivation?: ReadonlyMap<string, DesktopAuthMethod[]>): Record<string, unknown> {
+	const clean: Record<string, unknown> = {};
+	// The read path answers `status?.configured === true` — a boolean, always.
+	const configured = row.configured === true;
+	for (const key of COMPLETE_ROW_KEYS) {
+		const value = row[key];
+		if (key === "configured") {
+			clean[key] = configured;
+		} else if (key === "type") {
+			if (value === "oauth" || value === "api_key" || value === null) clean[key] = value;
+		} else if (key === "source") {
+			// The read path answers `configured && SOURCES[source] ? source : null`
+			// — the key is ALWAYS present: a value outside the vocabulary, or one
+			// claimed while unconfigured, is `null`, never a dropped key.
+			clean[key] = configured && typeof value === "string" && COMPLETE_SOURCES.has(value) ? value : null;
+		} else if (key === "methods") {
+			if (Array.isArray(value)) {
+				const inVocabulary = value.filter((method) => method === "oauth" || method === "api_key");
+				// The vocabulary filter alone would still let a row claim a method
+				// its own definition refuses. When the projection's own derivation
+				// has an entry for THIS row's provider — the same methods map
+				// `get_auth_status` answers — the claim is intersected with it;
+				// when the derivation has no entry (no provider definitions
+				// available, or an id the projection does not list), only the
+				// vocabulary filter applies, because there is nothing to prove a
+				// refusal against.
+				const allowed = derivation?.get(typeof row.provider === "string" ? row.provider : "");
+				clean[key] = allowed ? inVocabulary.filter((method) => allowed.includes(method)) : inVocabulary;
+			}
+		} else if (typeof value === "string") {
+			clean[key] = value.length <= DESKTOP_AUTH_LIMITS.displayName ? value : value.slice(0, DESKTOP_AUTH_LIMITS.displayName);
+		}
+	}
+	return clean;
+}
+
+/**
+ * A `login_complete` passes the read path's own projection: only the identity
+ * (the ANNOUNCED flow's, when the bridge supplies it) plus `providers` and
+ * `truncated` — the fields `get_auth_status` answers — cross. A row the helper
+ * stuffed with anything the read path does not expose (a status `label`, urls,
+ * detail blobs) loses the extras here; the payload is allowlisted, never spread
+ * through. Applied at the single publish choke point, so every path that
+ * publishes the event is covered.
+ */
+function sanitizeLoginComplete(
+	data: Record<string, unknown>,
+	identity?: { loginId?: string; provider?: string },
+	derivation?: ReadonlyMap<string, DesktopAuthMethod[]>,
+): Record<string, unknown> {
+	// An identity object the bridge supplies is authoritative field by field:
+	// `logout` passes `{}` because its answer carries no flow identity, so
+	// nothing the helper stuffed into `loginId`/`provider` crosses either. Only
+	// a MISSING identity falls back to the frame, and then only for well-formed
+	// strings.
+	const loginId = identity ? identity.loginId : typeof data.loginId === "string" ? data.loginId : undefined;
+	const provider = identity ? identity.provider : typeof data.provider === "string" ? data.provider : undefined;
+	const payload: Record<string, unknown> = {};
+	if (loginId !== undefined) payload.loginId = loginId;
+	if (provider !== undefined) payload.provider = provider;
+	if (Array.isArray(data.providers)) {
+		payload.providers = data.providers
+			.slice(0, DESKTOP_AUTH_LIMITS.providers)
+			.filter((row): row is Record<string, unknown> => row !== null && typeof row === "object" && !Array.isArray(row))
+			// The read path answers only plain provider ids; a row whose provider is
+			// not one — helper text cannot ride an identity field outward — is
+			// dropped here, exactly as projectAuthStatus drops it.
+			.filter((row) => typeof row.provider === "string" && PROVIDER_ID.test(row.provider))
+			.map((row) => sanitizeCompleteRow(row, derivation));
+	}
+	if (typeof data.truncated === "boolean") payload.truncated = data.truncated;
+	return payload;
+}
+
+/**
+ * A `login_failed` passes the same closed-wording gate as the helper's answers:
+ * the payload is allowlisted to the flow's identity plus the closed failure
+ * wording, a code outside the closed set is clamped to `internal_error`, and the
+ * message is ALWAYS that code's canonical wording — provider text never crosses,
+ * even for a code the helper sent legitimately. Applied at the single publish
+ * choke point, so no caller can bypass it and an event queued in a holding
+ * window is sanitized before it is held.
+ */
+function sanitizeLoginFailure(data: Record<string, unknown>, identity?: { loginId: string; provider: string }): Record<string, unknown> {
+	const code = typeof data.code === "string" && FAILURE_CODES.has(data.code as Exclude<DesktopLoginFailure, "cancelled">)
+		? data.code as Exclude<DesktopLoginFailure, "cancelled">
+		: "internal_error";
+	const payload: Record<string, unknown> = { code, message: failureMessage(code) };
+	// The identity is the ANNOUNCED flow's when the bridge supplies it; without it
+	// the payload is the bridge's own closed construction, whose loginId and
+	// provider come from the registered flow, never from helper text.
+	const loginId = identity ? identity.loginId : typeof data.loginId === "string" ? data.loginId : undefined;
+	const provider = identity ? identity.provider : typeof data.provider === "string" ? data.provider : undefined;
+	if (loginId !== undefined) payload.loginId = loginId;
+	if (provider !== undefined) payload.provider = provider;
+	return payload;
+}
+
+/** The only helper messages that may cross, keyed by the code they answer with. */
+const HELPER_ERROR_MESSAGES: Readonly<Record<string, string>> = {
+	invalid_request: INVALID_HELPER_REQUEST.message,
+	unknown_provider: UNKNOWN_PROVIDER.message,
+	method_unavailable: METHOD_UNAVAILABLE.message,
+	auth_busy: AUTH_BUSY.message,
+	unknown_login: UNKNOWN_LOGIN.message,
+	stale_prompt: STALE_PROMPT.message,
+	logout_failed: LOGOUT_FAILED.message,
+	auth_unavailable: AUTH_UNAVAILABLE.message,
+	internal_error: LOGIN_NOT_STARTED.message,
+};
+
+/** One message field of a helper answer is capped; a wedged helper cannot flood the wire. */
+const HELPER_MESSAGE_LIMIT = 200;
+
+/** Any string an event carries is capped; the same flood bound on the event side. */
+const HELPER_EVENT_TEXT_LIMIT = 1024;
+
+/** One helper event payload after string capping; the shape the bridge publishes. */
+type CappedEventData = { [key: string]: CappedEventValue };
+
+/**
+ * Caps every string in an event payload; the contract's payloads are flat rows
+ * plus one array of flat rows (`links`, `options`), and those rows' strings are
+ * capped too. Numbers and booleans are bounded by nature.
+ */
+function capEventData(data: Record<string, unknown>): CappedEventData {
+	const capped: CappedEventData = {};
+	for (const [key, item] of Object.entries(data)) capped[key] = capValue(item);
+	return capped;
+}
+
+/** One capped event value: a string (possibly truncated), an array or record of capped values, or a JSON primitive. */
+type CappedEventValue = string | number | boolean | null | CappedEventValue[] | { [key: string]: CappedEventValue };
+
+/** One value of an event payload, capped and shape-preserving at any depth: an array stays an array, a nested object stays an object, and every string inside either is capped. */
+function capValue(item: unknown): CappedEventValue {
+	if (typeof item === "string") {
+		return item.length <= HELPER_EVENT_TEXT_LIMIT ? item : item.slice(0, HELPER_EVENT_TEXT_LIMIT);
+	}
+	if (Array.isArray(item)) {
+		return item.map((row) => capValue(row));
+	}
+	if (item !== null && typeof item === "object") {
+		// A nested plain object recurses: the cap is over every string the
+		// payload carries, not only the flat ones — a nested object cannot
+		// bypass the flood bound.
+		return capEventData(item as Record<string, unknown>);
+	}
+	// Whatever remains is a JSON primitive (number, boolean, null); nothing
+	// else survives a helper JSON line.
+	return item as number | boolean | null;
+}
+
+/**
+ * A helper answer is trusted only when it carries one of the closed codes; its
+ * message crosses only from the closed wording, capped. The helper is the only
+ * producer today, but the bridge must not depend on that: a message outside the
+ * closed set is replaced by the closed wording for its code, never forwarded.
+ */
+function closedHelperError(response: HelperReply): { code: string; message: string } {
+	const error = response.error;
+	if (!error || typeof error !== "object" || typeof error.code !== "string" || !HELPER_ERROR_CODES.has(error.code)) {
+		return AUTH_UNAVAILABLE;
+	}
+	const code = error.code;
+	const canonical = HELPER_ERROR_MESSAGES[code] ?? AUTH_UNAVAILABLE.message;
+	const message =
+		typeof error.message === "string"
+			&& error.message.length <= HELPER_MESSAGE_LIMIT
+			&& Object.values(HELPER_ERROR_MESSAGES).includes(error.message)
+			? error.message
+			: canonical;
+	return { code, message };
+}
+
+/**
+ * The single event-payload gate: every frame that reaches the wire passes here,
+ * held or immediate. A failure is closed-worded, a completion carries only what
+ * the read path exposes, and a terminal frame takes its identity from the flow
+ * the child announced — never from the frame, so a hostile helper cannot ride a
+ * `provider` field outward.
+ */
+function gateEventPayload(
+	event: string,
+	data: Record<string, unknown>,
+	identity: { loginId: string; provider: string } | undefined,
+	derivation?: ReadonlyMap<string, DesktopAuthMethod[]>,
+): Record<string, unknown> {
+	if (event === "login_failed") return sanitizeLoginFailure(data, identity);
+	if (event === "login_complete") return sanitizeLoginComplete(data, identity, derivation);
+	if (event === "login_cancelled") {
+		// The reason vocabulary is closed: "user", "superseded" (a begin superseded
+		// the flow) or "session_changed". Anything else a helper stuffed into the
+		// field — a URL can carry a secret — is clamped to "session_changed", never
+		// forwarded verbatim.
+		const reason = data.reason === "user" || data.reason === "superseded" ? data.reason : "session_changed";
+		return identity ? { loginId: identity.loginId, provider: identity.provider, reason } : { ...data, reason };
+	}
+	return data;
+}
