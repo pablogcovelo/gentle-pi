@@ -179,6 +179,280 @@ type Emit = (event: string, data: Record<string, unknown>) => void;
  */
 type PendingRequest = { resolve: (reply: HelperReply) => void; timer: ReturnType<typeof setTimeout>; tag?: unknown };
 
+/** The helper child: JSON lines in, answers and events out, killed with a settle grace.
+ *
+ * Every outward line the parent sends — every event, the exit failure, the
+ * session-change cancellation — is published through the bridge's single
+ * `publish` choke point; nothing in this file reaches `emit` directly.
+ */
+class HelperChild {
+	private buffer = "";
+	private sequence = 0;
+	private readonly pending = new Map<number, PendingRequest>();
+	/** Set once the child exited or failed to spawn; further requests answer at once. */
+	exited = false;
+	/** Set once stdin was ended (an idle retire or a session teardown); such a child is never reused — the next begin spawns a fresh one. */
+	retired = false;
+	/** The loginIds THIS child announced with a begin answer, mapped to the provider the begin named.
+	 * Only events naming one of these belong to a flow the client knows; anything else the child
+	 * emits is a ghost flow. The provider is the identity the bridge re-attaches to the flow's
+	 * events, so helper text can never ride an identity field outward. */
+	readonly announced = new Map<string, string>();
+	/** The loginIds THIS child has already ended with a terminal frame. After the terminal, nothing
+	 * more of that loginId crosses: the bridge must not depend on the shipped helper suppressing
+	 * its own post-terminal events. */
+	readonly ended = new Set<string>();
+
+	private readonly child: ChildProcess;
+	private readonly timeoutMs: number;
+	private readonly onEvent: (event: string, data: Record<string, unknown>) => void;
+	private readonly onExit: () => void;
+	private readonly onReply: (reply: HelperReply, tag?: unknown) => void;
+	private readonly onTimeout: () => void;
+
+	constructor(
+		child: ChildProcess,
+		timeoutMs: number,
+		onEvent: (event: string, data: Record<string, unknown>) => void,
+		onExit: () => void,
+		onReply: (reply: HelperReply, tag?: unknown) => void,
+		onTimeout: () => void,
+	) {
+		// No parameter properties: this file runs under Node's strip-only TypeScript
+		// mode, which refuses that syntax.
+		this.child = child;
+		this.timeoutMs = timeoutMs;
+		this.onEvent = onEvent;
+		this.onExit = onExit;
+		this.onReply = onReply;
+		this.onTimeout = onTimeout;
+		child.stdout?.setEncoding("utf8");
+		child.stdout?.on("data", (chunk: unknown) => {
+			this.buffer += String(chunk);
+			let index = this.buffer.indexOf("\n");
+			while (index !== -1) {
+				const line = this.buffer.slice(0, index);
+				this.buffer = this.buffer.slice(index + 1);
+				index = this.buffer.indexOf("\n");
+				this.dispatch(line);
+			}
+			if (this.buffer.length > HELPER_LINE_LIMIT) this.buffer = "";
+		});
+		child.on("error", () => this.settleExit());
+		child.on("exit", () => this.settleExit());
+		// EPIPE once the helper is gone; a request in flight times out instead.
+		child.stdin?.on("error", () => {});
+	}
+
+	/** One request in, at most one answer out. Never rejects: failures answer the closed code. */
+	request(verb: string, params: Record<string, unknown>, tag?: unknown): Promise<HelperReply> {
+		if (this.exited) return Promise.resolve({ ok: false, error: AUTH_UNAVAILABLE });
+		const id = ++this.sequence;
+		return new Promise((resolve) => {
+			const timer = setTimeout(() => {
+				this.pending.delete(id);
+				// The bridge learns of the deadline synchronously, before the caller's
+				// continuation runs, so a flow the deadline kills can be marked dead in
+				// the same tick nothing else can dispatch into.
+				this.onTimeout();
+				resolve({ ok: false, error: AUTH_UNAVAILABLE });
+			}, this.timeoutMs);
+			this.pending.set(id, { resolve, timer, tag });
+			try {
+				this.child.stdin?.write(`${JSON.stringify({ id, verb, ...params })}\n`);
+			} catch {
+				clearTimeout(timer);
+				this.pending.delete(id);
+				resolve({ ok: false, error: AUTH_UNAVAILABLE });
+			}
+		});
+	}
+
+	private dispatch(line: string): void {
+		if (line.length > HELPER_LINE_LIMIT) return;
+		let message: unknown;
+		try {
+			message = JSON.parse(line);
+		} catch {
+			return;
+		}
+		if (!message || typeof message !== "object") return;
+		const record = message as Record<string, unknown>;
+		if (typeof record.event === "string") {
+			if (record.data && typeof record.data === "object") this.onEvent(record.event, capEventData(record.data as Record<string, unknown>));
+			return;
+		}
+		const waiter = typeof record.id === "number" ? this.pending.get(record.id) : undefined;
+		if (!waiter) return;
+		clearTimeout(waiter.timer);
+		this.pending.delete(record.id as number);
+		// Lines are processed strictly in arrival order and the reply settles at
+		// once: its promise continues in the microtask queue, still inside the turn
+		// that read it. No deferral and no later read can jump ahead of it, so an
+		// event that shares the answer's moment was dispatched either before the
+		// caller's continuation resumed (it registered the flow, see onHelperReply)
+		// or was held into the bridge's holding window, which only the extension
+		// releases after the router settled the response frame.
+		const reply: HelperReply = {
+			ok: record.ok === true,
+			data: record.data,
+			error: record.error as { code: string; message: string } | undefined,
+		};
+		this.onReply(reply, waiter.tag);
+		waiter.resolve(reply);
+	}
+
+	private settleExit(): void {
+		if (this.exited) return;
+		this.exited = true;
+		for (const waiter of this.pending.values()) {
+			clearTimeout(waiter.timer);
+			waiter.resolve({ ok: false, error: AUTH_UNAVAILABLE });
+		}
+		this.pending.clear();
+		this.onExit();
+	}
+
+	/** Ends stdin so the helper settles its credential writes and exits; never reused afterwards. */
+	retire(): void {
+		if (this.retired || this.exited) return;
+		this.retired = true;
+		try {
+			this.child.stdin?.end();
+		} catch { /* already gone */ }
+	}
+
+	/** Ends stdin so the helper settles its credential writes, then kills after a grace period. */
+	async kill(): Promise<void> {
+		if (this.exited) return;
+		try {
+			this.child.stdin?.end();
+		} catch { /* already gone */ }
+		await new Promise<void>((resolve) => {
+			const timer = setTimeout(() => {
+				try {
+					this.child.kill("SIGKILL");
+				} catch { /* keep waiting for exit */ }
+			}, HELPER_KILL_GRACE_MS);
+			this.child.once("exit", () => {
+				clearTimeout(timer);
+				resolve();
+			});
+		});
+	}
+}
+
+const HELPER_LINE_LIMIT = 1024 * 1024;
+const HELPER_KILL_GRACE_MS = 1000;
+const DEFAULT_HELPER_TIMEOUT_MS = 10_000;
+
+/**
+ * How long an idle helper — one with no open flow and no request in flight —
+ * stays warm before its stdin is ended and it exits. Cold-starting the helper
+ * costs ~400 ms (a full node boot plus the helper's own ModelRuntime build),
+ * and the owner's flow pays that on EVERY gesture that follows a terminal
+ * event: cancel, then begin again, is one cold start per attempt. Keeping the
+ * helper warm across terminal events makes the next begin ~1 ms; two minutes
+ * is far longer than any human pause between gestures (the cancel→restart gap
+ * is sub-second), while bounding the warm helper's memory — it holds a full
+ * ModelRuntime — to two minutes after the last activity. A fresh gesture
+ * always finds a live helper or pays one cold start after two idle minutes;
+ * reset, dispose and a session switch still kill it outright.
+ */
+const HELPER_IDLE_RETIRE_MS = 120_000;
+
+export interface DesktopAuthLoginOptions {
+	/** Spawn seam for tests; production spawns `node --experimental-strip-types` on the helper entry. */
+	spawn?: (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
+	/** Deadline for one helper answer; a wedged helper answers `auth_unavailable` instead of hanging. */
+	helperTimeoutMs?: number;
+}
+
+/**
+ * Pi's `ModelRegistry` predates `getProviders()`: the sign-in methods are
+ * declared on each provider definition it returns from `getProvider(id)`. This
+ * adapter derives the definitions the credential projection reads, so
+ * capability reporting is real from a plain session registry.
+ */
+export function withProviderDefinitions(registry: DesktopAuthRegistry): DesktopAuthRegistry {
+	if (typeof (registry as { getProviders?: unknown }).getProviders === "function") return registry;
+	const definitions = () => {
+		const ids = new Set<string>();
+		try {
+			for (const model of registry.getAll()) {
+				if (typeof (model as { provider?: unknown } | undefined)?.provider === "string") {
+					ids.add((model as { provider: string }).provider);
+				}
+			}
+		} catch {
+			return [];
+		}
+		return [...ids].map((id) => {
+			try {
+				return { id, auth: registry.getProvider?.(id)?.auth };
+			} catch {
+				return { id, auth: undefined };
+			}
+		});
+	};
+	return new Proxy(registry, {
+		get(target, property, receiver) {
+			if (property === "getProviders") return definitions;
+			return Reflect.get(target, property, receiver);
+		},
+	});
+}
+
+const wrappedContexts = new WeakMap<object, unknown>();
+
+/**
+ * Wraps a command context so `ctx.modelRegistry` carries the derived provider
+ * definitions: the credential-status bridge then reports real `methods` even
+ * though the runtime never exposed `getProviders`.
+ */
+export function withDeclaredProviderMethods(context: unknown): unknown {
+	if (!context || typeof context !== "object") return context;
+	const cached = wrappedContexts.get(context);
+	if (cached) return cached;
+	const registry = (context as { modelRegistry?: unknown }).modelRegistry;
+	if (!registry || typeof registry !== "object" || typeof (registry as { getProviders?: unknown }).getProviders === "function") {
+		return context;
+	}
+	const enriched = withProviderDefinitions(registry as DesktopAuthRegistry);
+	const proxy = new Proxy(context, {
+		get(target, property, receiver) {
+			if (property === "modelRegistry") return enriched;
+			return Reflect.get(target, property, receiver);
+		},
+	});
+	wrappedContexts.set(context, proxy);
+	return proxy;
+}
+
+/** The registry lives on the extension context, like every other Desktop slice. */
+function loginRegistry(context: unknown): DesktopLoginSessionRegistry | undefined {
+	const fromContext = (context as { modelRegistry?: unknown } | undefined)?.modelRegistry;
+	let registry: DesktopLoginSessionRegistry | undefined;
+	if (isDesktopAuthRegistry(fromContext)) registry = fromContext;
+	else if (isDesktopAuthRegistry(context)) registry = context;
+	return registry ? withProviderDefinitions(registry) : undefined;
+}
+
+/** The helper entry, spawned beside the running Pi process. */
+function helperEntry(): string {
+	return fileURLToPath(new URL("./desktop-auth-helper.ts", import.meta.url));
+}
+
+function helperSpawnOptions(): SpawnOptions {
+	return {
+		stdio: ["pipe", "pipe", "pipe"],
+		windowsHide: true,
+		// The helper reads credentials and models from the SAME agent directory
+		// the chat resolves, whatever environment the launcher used.
+		env: { ...process.env, GENTLE_DESKTOP_AGENT_DIR: getAgentDir(), NODE_NO_WARNINGS: "1" },
+	};
+}
+
 
 /**
  * The failure codes a `login_failed` may carry. A `cancelled` flow travels as
