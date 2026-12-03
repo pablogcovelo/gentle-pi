@@ -24,9 +24,11 @@ import {
 } from "./desktop-rpc-auth.ts";
 
 /**
- * The Desktop domain slice for credential status. No event and no write: the
- * credential store is Pi's, and sign-in and sign-out stay out of scope. A reset
- * drops the bound context and the answer of any call that started before it.
+ * The Desktop domain slice for credential status: no event and no write, because
+ * the credential store is Pi's. Sign-in and sign-out live in
+ * `lib/desktop-auth-login.ts`, which drives Pi's own flow and shares this
+ * projection. A reset drops the bound context and the answer of any call that
+ * started before it.
  */
 export class DesktopAuthBridge {
 	private host: ExtensionContext | undefined;
