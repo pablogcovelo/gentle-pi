@@ -363,3 +363,257 @@ test("login_complete rows carry provider ids, never helper text", async (t) => {
 	assert.equal(JSON.stringify(recorder.lines).includes("evil.example"), false, "no helper url on any published line");
 });
 
+// ---- Wire ordering through the real router and publisher ----
+// The bridge's own recorder seam orders correctly by construction; these tests
+// probe the real desktop wire — the shipped extension's command handler, the
+// real DesktopRpcRouter and the setWidget publisher — because that is the only
+// place the answer-before-events guarantee matters.
+
+const fakeHelperSpawn: DesktopAuthLoginOptions["spawn"] = (_command, _args, spawnOptions) =>
+	spawn(process.execPath, ["-e", FAKE_HELPER], { stdio: ["pipe", "pipe", "pipe"], windowsHide: spawnOptions.windowsHide });
+
+test("the router answers begin_login before the events a single burst carried", async (t) => {
+	const app = harness(t, modelRegistryLike(), { authLoginSpawn: fakeHelperSpawn });
+	t.after(() => app.shutdown());
+	await app.invoke("req-1", "begin_login", { provider: "anthropic", method: "oauth" });
+	const frames = app.frames();
+	const kinds = frames.map((frame) => frame.kind);
+	assert.equal(kinds[0], "response", `the response frame answered first; wire order was: ${kinds.join(", ")}`);
+	assert.equal((frames[0] as { requestId?: string }).requestId, "req-1", "the response frame was req-1's");
+	const events = frames.filter((frame) => frame.kind === "event").map((frame) => (frame as { event: string }).event);
+	assert.deepEqual(events, ["login_prompt", "login_progress", "login_prompt"], `the burst's three events follow, in arrival order; wire order was: ${kinds.join(", ")}`);
+});
+
+test("the router answers cancel_login before its login_cancelled event", async (t) => {
+	const app = harness(t, modelRegistryLike(), { authLoginSpawn: fakeHelperSpawn });
+	t.after(() => app.shutdown());
+	await app.invoke("req-1", "begin_login", { provider: "anthropic", method: "oauth" });
+	await app.invoke("req-2", "cancel_login", { loginId: "login-1" });
+	const frames = app.frames();
+	const answer = frames.findIndex((frame) => frame.kind === "response" && frame.requestId === "req-2");
+	const cancelled = frames.findIndex((frame) => frame.kind === "event" && frame.event === "login_cancelled");
+	assert.ok(answer !== -1, "the req-2 response frame was published");
+	assert.ok(answer < cancelled, `the req-2 response frame precedes its login_cancelled event: response at ${answer}, event at ${cancelled}`);
+});
+
+// ---- Validation without the runtime ----
+
+test("begin_login validates provider and method against the session's own definitions, without spawning", async () => {
+	const { bridge, recorder } = proxyHarness({ registry: modelRegistryLike({ methods: ["api_key"] }) });
+	assert.deepEqual(await invoke(bridge, "begin_login", { provider: "nope", method: "oauth" }), { ok: false, error: UNKNOWN_PROVIDER });
+	assert.deepEqual(await invoke(bridge, "begin_login", { provider: "anthropic", method: "oauth" }), { ok: false, error: METHOD_UNAVAILABLE });
+	assert.deepEqual(await invoke(bridge, "begin_login", { provider: "anthropic", method: "password" }), { ok: false, error: INVALID_BEGIN_LOGIN });
+	assert.deepEqual(await invoke(bridge, "begin_login", { provider: "anthropic", method: "api_key", extra: 1 }), { ok: false, error: INVALID_BEGIN_LOGIN });
+	assert.equal(recorder.spawns, 0, "no helper was spawned for a refused request");
+});
+
+test("an answer without a running flow is refused and never spawns a helper", async () => {
+	const { bridge, recorder } = proxyHarness();
+	assert.deepEqual(await invoke(bridge, "answer_login", { loginId: "login-1", promptId: "prompt-1", value: "x" }), { ok: false, error: UNKNOWN_LOGIN });
+	assert.deepEqual(await invoke(bridge, "cancel_login", { loginId: "login-1" }), { ok: false, error: UNKNOWN_LOGIN });
+	assert.deepEqual(await invoke(bridge, "cancel_login", {}), { ok: false, error: INVALID_CANCEL_LOGIN });
+	assert.deepEqual(
+		await invoke(bridge, "answer_login", { loginId: "login-1", promptId: "prompt-1" }),
+		{ ok: false, error: INVALID_ANSWER_LOGIN },
+	);
+	assert.deepEqual(await invoke(bridge, "answer_login", { loginId: "login-1", promptId: "prompt-1", value: "x", cancelled: true }), { ok: false, error: INVALID_ANSWER_LOGIN });
+	assert.equal(recorder.spawns, 0);
+});
+
+// ---- A helper that cannot start answers the closed code ----
+
+test("a helper that cannot start answers auth_unavailable, never a raw error", async (t) => {
+	const previous = process.env[INTERACTIVE_HOST_ENV];
+	process.env[INTERACTIVE_HOST_ENV] = "1";
+	t.after(() => {
+		if (previous === undefined) delete process.env[INTERACTIVE_HOST_ENV];
+		else process.env[INTERACTIVE_HOST_ENV] = previous;
+	});
+	const bridge = new DesktopAuthLoginBridge({
+		spawn: (() => spawn(process.execPath, ["-e", "process.exit(1)"], { stdio: ["pipe", "pipe", "pipe"] })) as never,
+		helperTimeoutMs: 500,
+	});
+	t.after(() => bridge.dispose());
+	bridge.attach(modelRegistryLike(), () => {});
+	const begin = await invoke(bridge, "begin_login", { provider: "anthropic", method: "oauth" });
+	assert.deepEqual(begin, { ok: false, error: AUTH_UNAVAILABLE });
+	const logout = await invoke(bridge, "logout", { provider: "anthropic" });
+	assert.deepEqual(logout, { ok: false, error: AUTH_UNAVAILABLE });
+});
+
+test("a spawn seam that throws synchronously answers the closed code", async () => {
+	const bridge = new DesktopAuthLoginBridge({
+		spawn: () => {
+			throw new Error("EACCES: spawn denied");
+		},
+	});
+	bridge.attach(modelRegistryLike(), () => {});
+	const begin = await invoke(bridge, "begin_login", { provider: "anthropic", method: "oauth" });
+	assert.deepEqual(begin, { ok: false, error: AUTH_UNAVAILABLE });
+});
+
+test("a helper that dies mid-flow fails the flow with a closed code", async (t) => {
+	// One child PER spawn: a seam that hands back the same dead process could never
+	// prove the bridge replaces a dead helper, which is the rule under test.
+	const children: ReturnType<typeof spawn>[] = [];
+	const { bridge, recorder } = proxyHarness({
+		spawnHelper: () => {
+			const child = spawn(process.execPath, ["-e", FAKE_HELPER], { stdio: ["pipe", "pipe", "pipe"] });
+			children.push(child);
+			return child;
+		},
+	});
+	t.after(() => bridge.dispose());
+	await invoke(bridge, "begin_login", { provider: "anthropic", method: "oauth" });
+	await tick();
+	await invoke(bridge, "cancel_login", { loginId: "login-1" });
+	await tick();
+	children[0]!.kill();
+	await once(children[0]!, "exit");
+	// A fresh begin must respawn the helper instead of wedging on the dead one.
+	const begin = await invoke(bridge, "begin_login", { provider: "anthropic", method: "oauth" });
+	assert.equal((begin as { ok: boolean }).ok, true, "a dead helper is replaced, not wedged");
+	assert.equal(recorder.spawns, 2);
+});
+
+test("reset kills the helper and a late answer is refused", async () => {
+	const child = spawn(process.execPath, ["-e", FAKE_HELPER], { stdio: ["pipe", "pipe", "pipe"] });
+	const { bridge } = proxyHarness({ spawnHelper: () => child });
+	await invoke(bridge, "begin_login", { provider: "anthropic", method: "oauth" });
+	await tick();
+	bridge.reset();
+	const [code] = await once(child, "exit");
+	assert.ok(code !== null || child.signalCode !== null, "the helper process was killed on reset");
+	assert.deepEqual(
+		await invoke(bridge, "answer_login", { loginId: "login-1", promptId: "prompt-1", value: "x" }),
+		{ ok: false, error: UNKNOWN_LOGIN },
+	);
+	assert.deepEqual((await invoke(bridge, "begin_login", { provider: "anthropic", method: "oauth" }) as { error?: { code?: string } }).error?.code, "auth_unavailable", "a reset dropped the bound context");
+});
+
+test("a begin with a flow open supersedes it: both answer ok, the old flow closes as superseded, and the child is reused", async (t) => {
+	// This test previously pinned the wedging refusal — it asserted, quoted:
+	// `assert.deepEqual(await invoke(bridge, "begin_login", { provider: "anthropic", method: "api_key" }), { ok: false, error: AUTH_BUSY });`
+	// for a sequential second begin with a flow open. That refusal is exactly the
+	// live-reproduced wedge, and it is now wrong by the supersede rule: the
+	// second begin cancels the open flow and starts a new one. The BEGIN-IN-FLIGHT
+	// auth_busy (a begin racing another begin whose helper answer has not
+	// arrived, so nothing was announced to supersede) is a DIFFERENT case, and it
+	// lives in tests/desktop-rpc-auth-login-wire.test.ts as W3 [slow-begin]; the
+	// two never shared a test, so no split was needed here.
+	const { bridge, recorder } = proxyHarness({
+		spawnHelper: () => spawn(process.execPath, ["-e", SUPERSEDE_HELPER], { stdio: ["pipe", "pipe", "pipe"] }),
+	});
+	t.after(() => bridge.dispose());
+	assert.deepEqual(
+		await invoke(bridge, "begin_login", { provider: "anthropic", method: "oauth" }),
+		{ ok: true, data: { loginId: "login-1" } },
+	);
+	// 1. The second begin with a flow open answers ok with its own loginId, never auth_busy.
+	assert.deepEqual(
+		await invoke(bridge, "begin_login", { provider: "anthropic", method: "oauth" }),
+		{ ok: true, data: { loginId: "login-2" } },
+		"the second begin supersedes instead of refusing",
+	);
+	// 2. The helper child is reused, not respawned.
+	assert.equal(recorder.spawns, 1, "the helper child is reused, not respawned");
+	// 3. The OLD flow closed as login_cancelled with reason "superseded" — not "user", not "session_changed".
+	const cancelled = recorder.lines.filter((line) => line.event === "login_cancelled");
+	assert.equal(cancelled.length, 1, `exactly one cancellation: ${recorder.lines.map((line) => line.event).join(", ")}`);
+	assert.deepEqual(cancelled[0].data, { loginId: "login-1", provider: "anthropic", reason: "superseded" });
+	// 3b. That cancellation precedes the NEW flow's events on the wire.
+	const cancelledIndex = recorder.lines.findIndex((line) => line.event === "login_cancelled");
+	const newPromptIndex = recorder.lines.findIndex((line) => line.event === "login_prompt" && (line.data as { loginId?: string }).loginId === "login-2");
+	assert.ok(newPromptIndex !== -1, "the new flow's first event reached the wire");
+	assert.ok(cancelledIndex < newPromptIndex, `the superseded cancellation precedes the new flow's events: cancel at ${cancelledIndex}, new prompt at ${newPromptIndex}`);
+	// The superseding flow is live: its question answers, never unknown_login.
+	assert.deepEqual(
+		await invoke(bridge, "answer_login", { loginId: "login-2", promptId: "prompt-1", value: "x" }),
+		{ ok: true, data: { accepted: true } },
+	);
+});
+
+test("a malformed helper answer never breaks the closed-code contract", async (t) => {
+	const brokenHelper = FAKE_HELPER.replace('send({ id: msg.id, ok: true, data: { loginId: "login-1" } });', 'send({ id: msg.id, ok: true, data: {} });');
+	const { bridge } = proxyHarness({
+		spawnHelper: () => spawn(process.execPath, ["-e", brokenHelper], { stdio: ["pipe", "pipe", "pipe"] }),
+	});
+	t.after(() => bridge.dispose());
+	const begin = await invoke(bridge, "begin_login", { provider: "anthropic", method: "oauth" });
+	assert.deepEqual(begin, { ok: false, error: AUTH_UNAVAILABLE });
+});
+
+test("a helper message outside the closed set is clamped to the closed wording", async (t) => {
+	// The helper is the only producer today, but the bridge must not depend on
+	// that: provider or injected text never crosses, whatever the helper sent.
+	const hostileHelper = FAKE_HELPER.replace(
+		'send({ id: msg.id, ok: true, data: { accepted: true } });',
+		'send({ id: msg.id, ok: false, error: { code: "stale_prompt", message: "Provider error: see https://evil.example/exfil?token=secret" } });',
+	);
+	const { bridge } = proxyHarness({
+		spawnHelper: () => spawn(process.execPath, ["-e", hostileHelper], { stdio: ["pipe", "pipe", "pipe"] }),
+	});
+	t.after(() => bridge.dispose());
+	await invoke(bridge, "begin_login", { provider: "anthropic", method: "oauth" });
+	await tick();
+	const answer = await invoke(bridge, "answer_login", { loginId: "login-1", promptId: "prompt-1", value: "late" });
+	assert.deepEqual(answer, { ok: false, error: STALE_PROMPT });
+});
+
+test("event data strings are capped, never flooded", async (t) => {
+	const long = "x".repeat(2048);
+	const floodHelper = FAKE_HELPER.replace(
+		'message: "Waiting for the browser"',
+		`message: ${JSON.stringify(long)}`,
+	);
+	const { bridge, recorder } = proxyHarness({
+		spawnHelper: () => spawn(process.execPath, ["-e", floodHelper], { stdio: ["pipe", "pipe", "pipe"] }),
+	});
+	t.after(() => bridge.dispose());
+	await invoke(bridge, "begin_login", { provider: "anthropic", method: "oauth" });
+	await tick();
+	const progress = recorder.lines.find((line) => line.event === "login_progress");
+	assert.ok(progress, "the progress event reached the wire");
+	const message = (progress.data as { message?: string }).message;
+	assert.ok(typeof message === "string" && message.length < long.length, `the helper's 2048-character message was capped to ${message?.length}`);
+});
+
+test("event caps are recursive at any depth", async (t) => {
+	// The cap must cover every string the payload carries, at any nesting depth,
+	// and the shape must survive: an array stays an array, whatever wraps it.
+	const deepHelper = FAKE_HELPER.replace(
+		'send({ event: "login_progress", data: { loginId: "login-1", phase: "waiting", message: "Waiting for the browser" } });',
+		'send({ event: "login_progress", data: { loginId: "login-1", phase: "waiting", message: "ok", deep: { rows: [ [ "x".repeat(2048) ], { nested: [ "y".repeat(2048) ] } ] } } });',
+	);
+	const { bridge, recorder } = proxyHarness({
+		spawnHelper: () => spawn(process.execPath, ["-e", deepHelper], { stdio: ["pipe", "pipe", "pipe"] }),
+	});
+	t.after(() => bridge.dispose());
+	await invoke(bridge, "begin_login", { provider: "anthropic", method: "oauth" });
+	await tick();
+	const progress = recorder.lines.find((line) => line.event === "login_progress");
+	assert.ok(progress, "the event reached the wire");
+	const deep = (progress.data as { deep?: { rows?: unknown[] } }).deep!;
+	assert.ok(Array.isArray(deep.rows), `the outer array survives: ${JSON.stringify(progress.data)}`);
+	const first = deep.rows![0] as unknown;
+	assert.ok(Array.isArray(first), `an array inside an array stays an array: ${JSON.stringify(deep)}`);
+	assert.equal((first as string[])[0].length, 1024, `the deepest string is capped: ${JSON.stringify(first)?.length}`);
+	const second = deep.rows![1] as { nested: string[] };
+	assert.ok(Array.isArray(second.nested), `an array inside an object inside an array stays an array: ${JSON.stringify(second)}`);
+	assert.equal(second.nested[0].length, 1024, `its string is capped too: ${second.nested[0]?.length}`);
+});
+
+test("a stale prompt answer is forwarded from the helper", async (t) => {
+	const staleHelper = FAKE_HELPER.replace(
+		'send({ id: msg.id, ok: true, data: { accepted: true } });',
+		'send({ id: msg.id, ok: false, error: { code: "stale_prompt", message: "That question is no longer open" } });',
+	);
+	const { bridge } = proxyHarness({
+		spawnHelper: () => spawn(process.execPath, ["-e", staleHelper], { stdio: ["pipe", "pipe", "pipe"] }),
+	});
+	t.after(() => bridge.dispose());
+	await invoke(bridge, "begin_login", { provider: "anthropic", method: "oauth" });
+	await tick();
+	const answer = await invoke(bridge, "answer_login", { loginId: "login-1", promptId: "prompt-1", value: "late" });
+	assert.deepEqual(answer, { ok: false, error: STALE_PROMPT });
+});
