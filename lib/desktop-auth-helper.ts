@@ -300,6 +300,16 @@ export class DesktopAuthHelperServer {
 			|| request.cancelled !== undefined) {
 			return { ok: false, error: INVALID_LOGOUT };
 		}
+		// A logout while a sign-in for the same provider is still in flight has to
+		// settle that flow first: the runtime keeps writing that login's
+		// credentials, so a login that settles after logout would re-persist them
+		// and answer login_complete, leaving a logout the user saw succeed with the
+		// provider signed in again. Same abort-and-settle path a cancel takes.
+		const active = this.flow;
+		if (active && !active.done && active.provider === provider) {
+			active.controller.abort();
+			this.fail(active, Object.assign(new Error("cancelled"), { name: "AbortError" }));
+		}
 		try {
 			await this.runtime.logout(provider);
 			// The runtime synchronized its own credential state; a local refresh
