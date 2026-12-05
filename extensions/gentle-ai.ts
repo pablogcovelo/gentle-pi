@@ -88,7 +88,7 @@ import {
 	type BackgroundSubagentsPolicy,
 	type BackgroundSubagentsResolution,
 } from "../lib/background-subagents-policy.ts";
-import { installPackageAssets, getPackageAssetOwner, hasPackageAssetOwnerInstallation, type PackageAssetOwner, isPackageManagedSddAsset, updatePackageManagedSddAgentOwnership } from "../lib/agent-assets.ts";
+import { installPackageAssets, getPackageAssetOwner, type PackageAssetOwner, isPackageManagedSddAsset, updatePackageManagedSddAgentOwnership } from "../lib/agent-assets.ts";
 import {
 	THINKING_LEVELS,
 	normalizeModelConfig,
@@ -106,24 +106,19 @@ import {
 } from "../lib/model-routing-authority.ts";
 import {
 	bootstrapProfilesFile,
-	buildProfileListItems,
 	createProfile,
 	deleteProfile,
 	duplicateProfile,
 	formatOrchestratorSelection,
-	formatRoutingRow,
 	isProfileOrchestratorKey,
 	parseProfileExportTextWithDrops,
 	PROFILE_ORCHESTRATOR_KEY,
 	profileExportPath,
-	profileRoutingRows,
-	unmatchedRoutingNotes,
 	profilesFilePath,
 	readProfileOrchestrator,
 	readProfileWorkflow,
 	readProfilesFileResult,
 	renameProfile,
-	routingColumnWidths,
 	serializeProfileExport,
 	setActiveProfile,
 	setProfileControlledEngineering,
@@ -133,8 +128,6 @@ import {
 	DEFAULT_ORCHESTRATOR_MODE,
 	type AgentProfilesFile,
 	type OrchestratorMode,
-	type ProfileListItem,
-	type ProfileRoutingRow,
 	type ProfileWorkflow,
 	type ProfilesFileReadResult,
 	type ProfilesParseDrops,
@@ -147,9 +140,7 @@ import {
 	REPO_PROFILE_DECLARATION_GITIGNORE_RULES,
 	resolveProfilePin,
 	writeProfilePinSync,
-	type ProfilePinEvaluation,
 	type ProfilePinSource,
-	type ProfilePinStatus,
 } from "../lib/agent-profile-pin.ts";
 import { clearSessionProfileBinding, readSessionProfileBinding, readSessionProfileStartupNone } from "../lib/session-profile-binding.ts";
 import { createSessionProfileIntegration, hasPendingSessionProfileSelection, readCurrentSessionProfileOutcome, runCurrentSessionProfileSelection, waitCurrentSessionProfileSelection, type SessionProfileLifecycleManager } from "../lib/session-profile-integration.ts";
@@ -206,8 +197,6 @@ import {
 } from "../lib/persona-config.ts";
 import {
 	REVIEW_HOST_RELAY_FAILURE,
-	REVIEW_HOST_RELAY_PI_TIMEOUT_ENV,
-	REVIEW_HOST_RELAY_PI_TIMEOUT_MAX_MS,
 	REVIEW_HOST_RELAY_SUBMISSION_MISSING_MESSAGE,
 	REVIEW_HOST_RELAY_UNAVAILABLE_MESSAGE,
 	ReviewHostRelayError,
@@ -3403,13 +3392,6 @@ export async function readModelConfigAsync(
 	return result.status === "valid" ? result.config : {};
 }
 
-function writeModelConfig(cwd: string, config: AgentModelConfig): void {
-	const path = modelConfigPath(cwd);
-	mkdirSync(dirname(path), { recursive: true });
-	const cleaned = normalizeModelConfig(config) ?? {};
-	writeFileSync(path, `${JSON.stringify(cleaned, null, 2)}\n`);
-}
-
 async function writeModelConfigAsync(cwd: string, config: AgentModelConfig): Promise<void> {
 	const path = modelConfigPath(cwd);
 	await mkdir(dirname(path), { recursive: true });
@@ -6260,52 +6242,6 @@ function hasOwnProfile(profiles: Record<string, unknown>, name: string): boolean
 
 function profilesErrorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
-}
-
-/**
- * The pin layer that wins, in one line: the winning layer's scope, name, and exact
- * file path, or the first stale layer named as missing from the loaded store. An
- * invalid layer is reported by `profilePinDetailLines` instead, because a file that
- * is not a pin is not a layer that could ever win.
- */
-function profilePinStateLabel(
-	status: ProfilePinStatus | undefined,
-	evaluation: ProfilePinEvaluation,
-): string {
-	if (!status) return "none (not inside a Git worktree)";
-	if (evaluation.winner) {
-		return `${evaluation.winner.source}: ${evaluation.winner.profile} — ${evaluation.winner.path}`;
-	}
-	const stale = evaluation.stale[0];
-	if (stale) return `${stale.source}: ${stale.profile} (missing from this store) — ${stale.path}`;
-	return "none";
-}
-
-/**
- * Every line the panel needs to tell a pinned repository the truth: the winning
- * layer and its exact file, an explicit warning for a file that is not a pin named
- * by path (kept separate from a pin naming a profile this store no longer defines),
- * and one sentence that a winning pin outranks the globally active profile and every
- * global routing write.
- */
-function profilePinDetailLines(
-	status: ProfilePinStatus | undefined,
-	profiles: Record<string, unknown>,
-): string[] {
-	const evaluation = evaluateProfilePin(status, profiles);
-	const lines = [`pin           ${profilePinStateLabel(status, evaluation)}`];
-	const shownStale = evaluation.winner ? undefined : evaluation.stale[0];
-	for (const issue of evaluation.invalid) {
-		lines.push(`              invalid pin file ${issue.path} (${issue.source} layer); ignoring it — fix or remove the file.`);
-	}
-	for (const issue of evaluation.stale) {
-		if (issue === shownStale) continue;
-		lines.push(`              the ${issue.source} pin names "${issue.profile}", which this store does not define; ignoring it (${issue.path}).`);
-	}
-	if (evaluation.winner) {
-		lines.push("              This repository's subagent routing comes from the pin; the globally active profile and global routing writes do not apply here.");
-	}
-	return lines;
 }
 
 /**

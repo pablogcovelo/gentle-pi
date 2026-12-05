@@ -337,7 +337,6 @@ async function reminderRequest(sessionId: string, processEnv: NodeJS.ProcessEnv,
 	return await run(changeModel ? "b" : "a", messages) as never;
 }
 const humanMessage = { role: "user", content: [{ type: "text", text: HUMAN_TEXT }], timestamp: 1 };
-const anchorMessage = { role: "custom", customType: ANCHOR_TYPE, content: `anchor «${HUMAN_TEXT}»`, display: false, timestamp: 2 };
 const summarize = (messages: Array<{ role?: string; customType?: string }>) => messages.map(message => message.customType ?? message.role);
 
 test("reminder with the human message at the tail: the request ends with [reminder, anchor] naming the human", async () => {

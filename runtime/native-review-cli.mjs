@@ -2,7 +2,7 @@
 import { execFile, spawn } from "node:child_process";
 import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, posix, win32 } from "node:path";
+import { isAbsolute, join, posix, win32 } from "node:path";
 import { binaryDigest, gentleAiIsolationEnv, PackageLocalGentleAiBinaryMissingError, resolveGentleAiBinary } from "./gentle-ai-binary.mjs";
 import { GENTLE_PI_REVIEW_RELAY_CONTRACT, GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV } from "./review-relay-contract.mjs";
 import { decodeAgentRiskEscalation, decodeReviewAssessmentV1,                                                   } from "./review-risk-assessment.mjs";
@@ -729,8 +729,6 @@ function providerFlagValue(tokens                   , flag        )             
 	return found;
 }
 
-const NATIVE_RISK_LEVEL = ["low", "medium", "high"]         ;
-
 // gentle-ai's negotiated `start/v2` envelope is a closed schema
 // (`additionalProperties: false`), so the two projections its plain sibling
 // carries cannot be added to it without a new contract version. Both are
@@ -808,11 +806,6 @@ export function nativeRiskEvidencePhrases(riskLevel        , reasons            
 	const phrases = reasons.map((reason) => nativeRiskEvidencePhrase(reason)).filter((phrase) => phrase !== "");
 	return riskLevel === "medium" ? [REVIEW_MEDIUM_RISK_REASON, ...phrases] : phrases;
 }
-const NATIVE_REVIEW_LENS = ["review-risk", "review-resilience", "review-readability", "review-reliability"]         ;
-const NATIVE_START_ACTION_VALUES = Object.values(NATIVE_START_ACTION);
-// The pin table is intentionally preserved unchanged while #3587 is
-// unpublished. Last-event capture support is exercised through the explicit
-// dev-binary override; no source-level pin or contract-row mutation is allowed.
 const ORGANIC_PARITY_DARK = { mode: false, riskEvidence: false, hint: false, delivery: false }         ;
 
 export const NATIVE_CLI_CONTRACTS = Object.freeze({
@@ -1271,10 +1264,6 @@ function booleanValue(value         )          { if (typeof value !== "boolean")
 function nonNegativeInteger(value         )         { if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new Error("expected safe non-negative integer"); return value; }
 function positiveInteger(value         )         { if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) throw new Error("expected safe positive integer"); return value; }
 function stringArray(value         )                    { if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string" || entry.length === 0)) throw new Error("expected string array"); return value; }
-function decodeSelectedLenses(value         , riskLevel        , lensesRequired         )                    {
-	if (value === null && riskLevel === "low" && !lensesRequired) return [];
-	return stringArray(value);
-}
 function enumString(value         , allowed                   )         { const parsed = stringValue(value); if (!allowed.includes(parsed)) throw new Error("unsupported enum"); return parsed; }
 const NATIVE_DIAGNOSTIC_TEXT_LIMIT = 4_096;
 
@@ -1385,11 +1374,6 @@ function decodeReviewStartResponse(value         )                              
 	return body.schema === "gentle-ai.review-integration.start/v4"
 		? decodeReviewStartV4(body)
 		: decodeReviewStartV3(body);
-}
-function decodeReleaseEvidence(value         )       {
-	const release = exactObject(value, ["release_tree", "configuration_hash", "generated_artifact_hash", "provenance_hash", "publication_boundary_hash", "publication_state", "evidence_freshness_hash", "evidence_freshness_state"]);
-	for (const field of ["release_tree", "configuration_hash", "generated_artifact_hash", "provenance_hash", "publication_boundary_hash", "evidence_freshness_hash"]) requiredString(release[field]);
-	if (release.publication_state !== "sealed" || release.evidence_freshness_state !== "current") throw new Error("invalid release evidence");
 }
 function decodeNativeReviewRecovery(value         )                       {
 	const recovery = exactObject(value, ["predecessor_lineage_id", "predecessor_revision", "disposition", "reason", "actor", "recovered_at"], ["maintainer_authorization"]);
@@ -1527,96 +1511,6 @@ async function repositoryPathIdentity(value        )                  {
 async function repositoriesMatch(requested        , returned        )                   {
 	return (await repositoryPathIdentity(requested)) === (await repositoryPathIdentity(returned));
 }
-function decodeSnapshot(value         )       {
-	const snapshot = exactObject(value, ["kind", "base_tree", "candidate_tree", "paths_digest", "intended_untracked", "intended_untracked_proof", "paths", "identity"], ["ledger_ids"]);
-	enumString(snapshot.kind, ["current-changes", "base-diff", "commit-range", "fix-diff"]);
-	for (const field of ["base_tree", "candidate_tree", "paths_digest", "intended_untracked_proof", "identity"]) requiredString(snapshot[field]);
-	stringArray(snapshot.intended_untracked); stringArray(snapshot.paths);
-	if (snapshot.ledger_ids !== undefined) stringArray(snapshot.ledger_ids);
-}
-function decodeFinding(value         )       {
-	const finding = exactObject(value, ["id"], ["lens", "location", "severity", "claim", "proof_refs"]);
-	requiredString(finding.id);
-	if (finding.lens !== undefined) enumString(finding.lens, ["risk", "resilience", "readability", "reliability"]);
-	if (finding.location !== undefined) stringValue(finding.location);
-	if (finding.severity !== undefined) enumString(finding.severity, ["BLOCKER", "CRITICAL", "WARNING", "SUGGESTION"]);
-	if (finding.claim !== undefined) stringValue(finding.claim);
-	if (finding.proof_refs !== undefined) stringArray(finding.proof_refs);
-}
-function decodeLensResult(value         )       {
-	const result = exactObject(value, ["lens", "findings", "evidence", "result_hash"]);
-	enumString(result.lens, NATIVE_REVIEW_LENS);
-	if (!Array.isArray(result.findings)) throw new Error("invalid lens findings");
-	for (const finding of result.findings) decodeFinding(finding);
-	stringArray(result.evidence); requiredString(result.result_hash);
-}
-function decodeFindingEvidence(value         )       {
-	const evidence = exactObject(value, ["finding_id", "class", "proof"], ["causal_disposition"]);
-	requiredString(evidence.finding_id); enumString(evidence.class, ["deterministic", "inferential", "insufficient"]); requiredString(evidence.proof);
-	if (evidence.causal_disposition !== undefined) enumString(evidence.causal_disposition, ["introduced", "behavior-activated", "worsened", "pre-existing", "base-only", "unknown"]);
-}
-function decodeValidationCheck(value         )       {
-	const check = exactObject(value, ["evidence_hash", "fix_delta_hash", "passed"]);
-	requiredString(check.evidence_hash); requiredString(check.fix_delta_hash); booleanValue(check.passed);
-}
-function decodeReviewTransaction(value         )       {
-	const transaction = exactObject(
-		value,
-		["schema", "lineage_id", "mode", "generation", "state", "snapshot", "base_tree", "paths_digest", "initial_review_tree", "final_candidate_tree", "fix_delta_hash", "policy_hash", "ledger_hash", "ledger_findings_hash", "evidence_hash", "judge_proofs", "counters", "findings", "classifications", "outcomes", "fix_finding_ids", "pending_refuter_ids", "fix_caused_findings", "follow_ups"],
-		["genesis_paths", "invalidation_reason", "judge_proof_hash", "judge_agreement_hash", "release", "failed_evidence_revision", "original_criteria", "correction_regression", "risk_level", "selected_lenses", "lens_results", "original_changed_lines", "correction_budget", "proposed_correction_lines", "actual_correction_lines"],
-	);
-	if (transaction.schema !== "gentle-ai.review-transaction/v1") throw new Error("invalid review transaction schema");
-	requiredString(transaction.lineage_id); enumString(transaction.mode, ["ordinary_4r", "ordinary_bounded", "judgment_day"]); nonNegativeInteger(transaction.generation);
-	enumString(transaction.state, ["unreviewed", "reviewing", "judges_confirmed", "findings_frozen", "evidence_classified", "fix_required", "fixing", "fix_validating", "ready_final_verification", "final_verifying", "approved", "escalated", "invalidated"]);
-	decodeSnapshot(transaction.snapshot);
-	for (const field of ["base_tree", "paths_digest", "initial_review_tree", "final_candidate_tree", "fix_delta_hash", "policy_hash", "ledger_hash", "ledger_findings_hash", "evidence_hash"]) stringValue(transaction[field]);
-	for (const field of ["genesis_paths", "fix_finding_ids", "pending_refuter_ids"]) if (transaction[field] !== undefined) stringArray(transaction[field]);
-	for (const field of ["invalidation_reason", "judge_proof_hash", "judge_agreement_hash", "failed_evidence_revision"]) if (transaction[field] !== undefined) requiredString(transaction[field]);
-	if (!Array.isArray(transaction.judge_proofs)) throw new Error("invalid judge proofs");
-	for (const proof of transaction.judge_proofs) {
-		const row = exactObject(proof, ["judge_id", "execution_hash", "result_hash", "blind", "confirmed"]);
-		requiredString(row.judge_id); requiredString(row.execution_hash); requiredString(row.result_hash); booleanValue(row.blind); booleanValue(row.confirmed);
-	}
-	const counters = exactObject(transaction.counters, ["full_reviews", "refuter_batches", "fix_batches", "scoped_fix_validations", "final_verifications", "fix_rounds", "scoped_rejudgments", "judge_executions"], ["risk_executions", "resilience_executions", "readability_executions", "reliability_executions"]);
-	for (const value of Object.values(counters)) nonNegativeInteger(value);
-	for (const field of ["findings", "fix_caused_findings"]) {
-		if (!Array.isArray(transaction[field])) throw new Error("invalid transaction findings");
-		for (const finding of transaction[field]) decodeFinding(finding);
-	}
-	const classifications = object(transaction.classifications);
-	for (const evidence of Object.values(classifications)) decodeFindingEvidence(evidence);
-	const outcomes = object(transaction.outcomes);
-	for (const outcome of Object.values(outcomes)) enumString(outcome, ["corroborated", "refuted", "inconclusive", "info"]);
-	if (!Array.isArray(transaction.follow_ups)) throw new Error("invalid follow-ups");
-	for (const followUp of transaction.follow_ups) {
-		const row = exactObject(followUp, ["observation", "proof_refs"]);
-		requiredString(row.observation); stringArray(row.proof_refs);
-	}
-	for (const field of ["original_criteria", "correction_regression"]) if (transaction[field] !== undefined) decodeValidationCheck(transaction[field]);
-	if (transaction.release !== undefined) decodeReleaseEvidence(transaction.release);
-	if (transaction.risk_level !== undefined) enumString(transaction.risk_level, NATIVE_RISK_LEVEL);
-	if (transaction.selected_lenses !== undefined) for (const lens of stringArray(transaction.selected_lenses)) enumString(lens, NATIVE_REVIEW_LENS);
-	if (transaction.lens_results !== undefined) {
-		if (!Array.isArray(transaction.lens_results)) throw new Error("invalid lens results");
-		for (const result of transaction.lens_results) decodeLensResult(result);
-	}
-	for (const field of ["original_changed_lines", "correction_budget", "proposed_correction_lines", "actual_correction_lines"]) if (transaction[field] !== undefined) nonNegativeInteger(transaction[field]);
-}
-function hasCanonicalSelectedLenses(riskLevel        , selectedLenses                   )          {
-	if (new Set(selectedLenses).size !== selectedLenses.length) return false;
-	if (riskLevel === "low") return selectedLenses.length === 0;
-	if (riskLevel === "medium") return selectedLenses.length === 1;
-	return selectedLenses.length === NATIVE_REVIEW_LENS.length
-		&& NATIVE_REVIEW_LENS.every((lens) => selectedLenses.includes(lens));
-}
-
-function hasValidLensesRequired(action                   , state        , riskLevel        , lensesRequired         )          {
-	if (riskLevel === "low") return !lensesRequired;
-	if (action === NATIVE_START_ACTION.CREATED) return state === "reviewing" && lensesRequired;
-	if (action === NATIVE_START_ACTION.RESUMED) return !lensesRequired || state === "reviewing";
-	return !lensesRequired;
-}
-
 function nativeError(code                       , operation                       , mutating         , message        , result                 , launchAttempted = true, auditRecord                          , maxBufferBytes         )                       {
 	return new NativeReviewCliError(code, operation, launchAttempted, mutating, message, nativeProcessDiagnostics(operation, code, result, maxBufferBytes), auditRecord);
 }
@@ -1632,14 +1526,12 @@ class NativeReviewPlainCli {
 	                 executable                         ;
 	                 timeoutMs        ;
 	                 maxBufferBytes        ;
-	                 cleanupDirectory                                      ;
-	constructor(adapter                 , executable                          = resolveGentleAiBinary, timeoutMs = 30_000, maxBufferBytes = resolveNativeReviewMaxBufferBytes(), cleanupDirectory = (directory        ) => rm(directory, { recursive: true, force: true })) {
+	constructor(adapter                 , executable                          = resolveGentleAiBinary, timeoutMs = 30_000, maxBufferBytes = resolveNativeReviewMaxBufferBytes()) {
 		if (typeof executable === "string" && (!isAbsolute(executable) || executable === "gentle-ai")) throw new TypeError("Native review requires an absolute package-local executable");
 		this.adapter = adapter;
 		this.executable = executable;
 		this.timeoutMs = timeoutMs;
 		this.maxBufferBytes = maxBufferBytes;
-		this.cleanupDirectory = cleanupDirectory;
 	}
 
 	        executablePath(operation                       , mutating         )         {
@@ -2115,7 +2007,7 @@ export class NativeReviewCliV216                            {
 		this.timeoutMs = timeoutMs;
 		this.maxBufferBytes = maxBufferBytes;
 		this.cleanupDirectory = cleanupDirectory;
-		this.plain = new NativeReviewPlainCli(adapter, executable, timeoutMs, maxBufferBytes, cleanupDirectory);
+		this.plain = new NativeReviewPlainCli(adapter, executable, timeoutMs, maxBufferBytes);
 	}
 
 	        executablePath(operation                       , mutating         )         {

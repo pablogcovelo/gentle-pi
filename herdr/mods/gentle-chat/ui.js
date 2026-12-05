@@ -834,7 +834,7 @@ function sendOrStop(v, p) {
     .child(v.sending ? div().frames(SPINNER, 90) : icon("send", 13)).child("Send");
 }
 
-export function composer(v, p, pq) {
+export function composer(v, p) {
   const menu = slashMenu(v, p);
   // Clip, text and Send share one centre line (S8 report "no esta centrado"): the row centres
   // its three, and the text sits in a 42px box (the artboard's textarea height, l.179) whose one

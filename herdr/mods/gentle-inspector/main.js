@@ -177,7 +177,7 @@ export default class GentleInspector extends View {
   // The review switch: `gentle-ai review mode enable|disable`, exactly as you would run it, after
   // a confirmation. It is the GLOBAL switch (its default scope): every repository of this user
   // changes, and a repository's own clone-local "off" still wins. Its own output is the answer.
-  switchRdd(cx) {
+  switchRdd() {
     const cwd = this.rdd?.cwd;
     const on = this.rdd?.effective === "on";
     if (!cwd || this.busy) return;
