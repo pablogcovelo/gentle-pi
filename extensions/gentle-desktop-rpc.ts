@@ -196,10 +196,6 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		// profiles, agents, changes, review, stats, and updates answers are awaited in fall-through order, so an unknown
 		// method still resolves to the router's `unsupported_method` instead of an
 		// early `undefined`.
-		// Config and tools are synchronous bridges; permission, usage, design, jobs,
-		// profiles, agents, changes, review, stats, and updates answers are awaited in fall-through order, so an unknown
-		// method still resolves to the router's `unsupported_method` instead of an
-		// early `undefined`.
 		const configOutcome = config.handle(method, params);
 		if (configOutcome !== undefined) return configOutcome;
 		const toolsOutcome = tools.handle(method, params);
@@ -367,6 +363,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		jobs.reset();
 		profiles.reset();
 		agents.reset();
+		mcp.reset();
 		profile.reset();
 		worktree.reset();
 		sessionState.reset();
