@@ -360,7 +360,9 @@ function desktopHarness(t: test.TestContext, owner?: DesktopReviewService) {
 		},
 	} as unknown as ExtensionAPI;
 	if (owner) pi.events.on(DESKTOP_REVIEW_SERVICE_CHANNEL, (payload) => (payload as { respond(value: unknown): void }).respond(owner));
-	desktopRpc(pi);
+	const telemetryRoot = mkdtempSync(join(tmpdir(), "gs-telemetry-state-"));
+	t.after(() => rmSync(telemetryRoot, { recursive: true, force: true }));
+	desktopRpc(pi, { telemetryStateDirectory: () => telemetryRoot, watch: () => () => {} });
 	const lines: any[] = [];
 	const ctx = { mode: "rpc", cwd: "/repo", ui: { setWidget(key: string, widget: string[]) { assert.equal(key, DESKTOP_RPC_WIDGET); lines.push(JSON.parse(widget[0]!)); } } };
 	handlers.get("session_start")?.({}, ctx);
@@ -384,8 +386,8 @@ test("the Desktop transport advertises the review methods and event", async (t) 
 	const reviewAt = data.events.indexOf("review_mode_changed");
 	assert.deepEqual(
 		data.events.slice(reviewAt),
-		["review_mode_changed", "profile_binding_changed", ...DESKTOP_AUTH_EVENTS],
-		"the review event is advertised immediately before the binding event, with the auth events last",
+		["review_mode_changed", "profile_binding_changed", ...DESKTOP_AUTH_EVENTS, "telemetry_changed"],
+		"the review event is advertised immediately before the binding event, with the auth events and then the telemetry event after it",
 	);
 });
 
