@@ -68,3 +68,53 @@ above the synchronous bridge outcomes is duplicated verbatim.
 L3: pi-lens session cache reports 43 blocking findings in 14 files; every one is pre-existing
 on both `develop` and `main` (`git show <ref>:<file>` confirms), so none is a regression of
 the merge that `6115a2530` recorded.
+
+L4 (T5 bisect): swapping each candidate file for main's `a71b949fc` version named the cause:
+`lib/desktop-jobs-service.ts` flips 3 of the 5 (running-job escalation, job-alone waiting,
+missing `jobs_update`); `lib/desktop-feed.ts`, `extensions/gentle-desktop-rpc.ts` and
+`lib/desktop-agents-service.ts` flip none (the last two probes crash on develop-only
+exports). Root cause per failure: develop's v2 owner-read redesign makes both bridges
+refuse an owner read whose `truncated` flag is missing (`lib/desktop-jobs-service.ts:217`,
+`lib/desktop-agents-service.ts:264`), and the five tests' fake owners still speak the v1
+read shape. The real owner seam (`extensions/gentle-agents.ts:1351`) already supplies
+`truncated`, so the fixtures drifted behind the v2 contract; no assertion was touched.
+
+L5 (T5 fix): the five fake owner reads in the three test files now answer
+`truncated: false`, matching `DesktopJobsOwnerRead`/`DesktopAgentsOwnerRead` and the real
+owner; plus a behavior-identical lookup replacing a nested ternary pi-lens flagged in the
+live-work fixture. `runnable` and the absent persona field stay untouched.
+
+L6 (T5 verification): the three files pass 59/59 twice; `node scripts/check-types.mjs`
+reports 0 diagnostics; `node scripts/build-runtime-modules.mjs --check` matches (28
+modules).
+
+## Follow-up: the five develop-only feed failures
+
+S6. These five tests fail on `develop` and pass on `main` (`a71b949fc`), and they
+already failed on `develop` before the merge (`d529be74f`), so the merge is not
+the cause:
+
+- `tests/desktop-feed-live-work.test.ts` — `S15: background subagents keep a settled session waiting; working → waiting → idle publish within 50 ms` (actual label `Working`, expected `Working · 2 agents`) and `S15: a background job alone keeps the session waiting, and its end publishes at once`.
+- `tests/desktop-feed-actions-guards.test.ts` — `S2: an escalation is refused while a background job or a subagent runs, and within 2 s after the turn` and `S2: queued and waiting subagents count as busy for an escalation` (both answer no error where `escalation_while_busy` is expected).
+- `tests/desktop-feed.test.ts` — `S2: desktop RPC jobs answers and events are byte-identical with the feed loaded` (`1 !== 2`, a missing `jobs_update`).
+
+S7. The two `desktop-feed-actions-guards` and `desktop-feed-live-work` files are
+byte-identical to `main`; `lib/desktop-feed-actions.ts` is byte-identical too. The
+divergence that matters is `lib/desktop-feed.ts` (develop's `runnable` redesign and
+the removed persona), `extensions/gentle-desktop-feed.ts` and
+`lib/desktop-feed-sources.ts`. Fix the behavior, not the assertions: these tests
+pass on `main`, so they encode the contract.
+
+S8. Where a test encodes something `develop` deliberately removed (the persona
+feed field), say so instead of weakening the test.
+
+S9. Verification: the three files pass, `node scripts/check-types.mjs` reports no
+new diagnostics, and the full unit stage shows no failure beyond the known set
+(4 environment failures that also fail on `main`, plus `built-web-guard` under the
+session's `.codegraph` socket).
+
+### Tasks
+
+| ID | Specs | Surface |
+| --- | --- | --- |
+| T5 | S6-S9 | `lib/desktop-feed.ts`, `lib/desktop-feed-actions.ts`, `lib/desktop-feed-sources.ts`, `extensions/gentle-desktop-feed.ts`, `lib/desktop-agents-service.ts`, `lib/desktop-jobs-service.ts`, `extensions/gentle-desktop-rpc.ts`, the three test files |

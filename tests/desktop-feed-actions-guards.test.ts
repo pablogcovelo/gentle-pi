@@ -297,7 +297,7 @@ function sessionHarness(t: test.TestContext, options: { mode?: string; job?: str
 	bus.on(DESKTOP_JOBS_SERVICE_CHANNEL, (payload) => {
 		(payload as { respond(service: unknown): void }).respond({
 			schema: DESKTOP_JOBS_SERVICE_SCHEMA,
-			read: () => ({ sessionId: "sess-1", jobs: [{ id: "j1", label: "npm test", status: state.job, startedAt: 1, ...(state.job === "running" ? {} : { endedAt: Date.now() }) }] }),
+			read: () => ({ sessionId: "sess-1", jobs: [{ id: "j1", label: "npm test", status: state.job, startedAt: 1, ...(state.job === "running" ? {} : { endedAt: Date.now() }) }], truncated: false }),
 			cancel: () => ({ kind: "not_found" }),
 			observe: (fn: (sessionId: string) => void) => { jobsChanged = fn; return () => {}; },
 			dispose: () => {},
@@ -306,7 +306,7 @@ function sessionHarness(t: test.TestContext, options: { mode?: string; job?: str
 	bus.on(DESKTOP_AGENTS_SERVICE_CHANNEL, (payload) => {
 		(payload as { respond(service: unknown): void }).respond({
 			schema: DESKTOP_AGENTS_SERVICE_SCHEMA,
-			read: () => ({ sessionId: "sess-1", agents: [{ id: "a1", agent: "gentle-writer", status: state.agent, model: "sonnet", lastStep: "writing", usage: { total: 1, cost: 0 } }] }),
+			read: () => ({ sessionId: "sess-1", agents: [{ id: "a1", agent: "gentle-writer", status: state.agent, model: "sonnet", lastStep: "writing", usage: { total: 1, cost: 0 } }], truncated: false }),
 			cancel: () => ({ kind: "not_found" }),
 			observe: (fn: (sessionId: string) => void) => { agentsChanged = fn; return () => {}; },
 			dispose: () => {},

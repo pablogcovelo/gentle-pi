@@ -735,7 +735,7 @@ test("S2: desktop RPC jobs answers and events are byte-identical with the feed l
 			const mine = new Set<(sessionId: string) => void>();
 			request.respond({
 				schema: DESKTOP_JOBS_SERVICE_SCHEMA,
-				read: () => ({ sessionId: "sess-1", jobs }),
+				read: () => ({ sessionId: "sess-1", jobs, truncated: false }),
 				cancel: () => ({ kind: "not_found" }),
 				observe: (fn: (sessionId: string) => void) => { mine.add(fn); observers.add(fn); return () => { mine.delete(fn); observers.delete(fn); }; },
 				dispose: () => { for (const fn of mine) observers.delete(fn); },

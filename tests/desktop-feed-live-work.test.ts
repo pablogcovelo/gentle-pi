@@ -21,9 +21,20 @@ const NOW = Date.UTC(2026, 10, 16, 12, 0, 0);
 const settle = () => new Promise((resolve) => setTimeout(resolve, 150));
 const GENTLE_ENV = { PI_PROGRAM_STATUS_APP: "gentle-shell" };
 
+// The step label the fixture reports per owner status; every finished status
+// that is not "completed" reports "failed", as the nested ternary did before.
+const LAST_STEP: Record<DesktopAgentEntry["status"], DesktopAgentEntry["lastStep"]> = {
+	queued: "queued",
+	running: "writing",
+	waiting: "waiting",
+	completed: "completed",
+	failed: "failed",
+	cancelled: "failed",
+	timed_out: "failed",
+};
 const agent = (id: string, status: DesktopAgentEntry["status"]): DesktopAgentEntry => ({
 	id, agent: "gentle-writer", status, model: "sonnet",
-	lastStep: status === "running" ? "writing" : status === "completed" ? "completed" : status === "queued" ? "queued" : status === "waiting" ? "waiting" : "failed",
+	lastStep: LAST_STEP[status],
 	usage: { total: 10, cost: 0.01 },
 });
 const job = (id: string, status: DesktopJobEntry["status"]): DesktopJobEntry => ({ id, label: `job ${id}`, status, startedAt: NOW - 1000, ...(status === "running" ? {} : { endedAt: NOW, exitCode: 0 }) });
@@ -127,14 +138,14 @@ function harness(t: test.TestContext) {
 	const owners = { agents: [] as DesktopAgentEntry[], jobs: [] as DesktopJobEntry[], agentObservers: new Set<(id: string) => void>(), jobObservers: new Set<(id: string) => void>() };
 	pi.events.on(DESKTOP_AGENTS_SERVICE_CHANNEL, (payload) => (payload as { respond(service: unknown): void }).respond({
 		schema: DESKTOP_AGENTS_SERVICE_SCHEMA,
-		read: () => ({ sessionId: "sess-1", agents: owners.agents }),
+		read: () => ({ sessionId: "sess-1", agents: owners.agents, truncated: false }),
 		cancel: () => ({ kind: "not_found" }),
 		observe: (fn: (id: string) => void) => { owners.agentObservers.add(fn); return () => owners.agentObservers.delete(fn); },
 		dispose: () => {},
 	}));
 	pi.events.on(DESKTOP_JOBS_SERVICE_CHANNEL, (payload) => (payload as { respond(service: unknown): void }).respond({
 		schema: DESKTOP_JOBS_SERVICE_SCHEMA,
-		read: () => ({ sessionId: "sess-1", jobs: owners.jobs }),
+		read: () => ({ sessionId: "sess-1", jobs: owners.jobs, truncated: false }),
 		cancel: () => ({ kind: "not_found" }),
 		observe: (fn: (id: string) => void) => { owners.jobObservers.add(fn); return () => owners.jobObservers.delete(fn); },
 		dispose: () => {},
