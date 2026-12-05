@@ -15,8 +15,15 @@ import { basename, dirname } from "node:path";
 /** Debounce window shared by config and permission change detection. */
 export const DESKTOP_CHANGE_DEBOUNCE_MS = 250;
 
+/**
+ * A debounce-timer handle: whatever a `DesktopChangeTimers.set` returned,
+ * passed back to its `clear`. Real timers return Node's `Timeout`; test fakes a
+ * counter.
+ */
+export type DesktopChangeTimerHandle = number | ReturnType<typeof setTimeout>;
+
 export interface DesktopChangeTimers {
-	set(fn: () => void, ms: number): unknown;
+	set(fn: () => void, ms: number): DesktopChangeTimerHandle;
 	clear(handle: unknown): void;
 }
 
@@ -92,7 +99,7 @@ export interface DesktopDebouncer {
 }
 
 export function createDesktopDebouncer(timers: DesktopChangeTimers, ms: number, run: () => void): DesktopDebouncer {
-	let handle: unknown;
+	let handle: DesktopChangeTimerHandle | undefined;
 	let pending = false;
 	const cancel = () => {
 		if (!pending) return;

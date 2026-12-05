@@ -722,8 +722,14 @@ export function desktopFeedDigest(snapshot: DesktopFeedSnapshot): string {
 
 // ---- Two-tier scheduling (S13) ----
 
+/**
+ * A scheduled-timer handle: whatever a `DesktopFeedTimers.set` returned, passed
+ * back to its `clear`. Real timers return Node's `Timeout`; test fakes a counter.
+ */
+export type DesktopFeedTimerHandle = number | ReturnType<typeof setTimeout>;
+
 export interface DesktopFeedTimers {
-	set(fn: () => void, ms: number): unknown;
+	set(fn: () => void, ms: number): DesktopFeedTimerHandle;
 	clear(handle: unknown): void;
 }
 
@@ -764,7 +770,7 @@ export function createDesktopFeedScheduler(flush: () => void, timers: DesktopFee
 	const intervalMs = options.intervalMs ?? DESKTOP_FEED_BUSY_INTERVAL_MS;
 	const now = options.now ?? Date.now;
 	const busy = options.busy ?? (() => false);
-	let pending: unknown;
+	let pending: DesktopFeedTimerHandle | undefined;
 	let armed = false;
 	let dueAt = 0;
 	let lastRun = -Infinity;

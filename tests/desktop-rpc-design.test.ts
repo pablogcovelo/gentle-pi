@@ -140,7 +140,7 @@ test("createDesignCanvas reports state and observes actual open/refresh/stop tra
 	const canvas = createDesignCanvas(
 		() => ({ queued: false }),
 		{
-			startServer: async (options: DesignCanvasServerOptions) => ({
+			startServer: async (_options: DesignCanvasServerOptions) => ({
 				port: 4100,
 				token: "tok",
 				url: "http://127.0.0.1:4100/tok/",

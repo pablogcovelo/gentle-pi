@@ -254,7 +254,7 @@ test("refresh_subscription_usage delegates to the owner and returns response bef
 	const { service, refreshCalls } = makeService(
 		() => ({ providers: [ownerEntry({ provider: "openai-codex", snapshot })] }),
 		{
-			refresh: async (provider) => {
+			refresh: async (_provider) => {
 				snapshot = codexSnapshot(NOW + 1);
 				return { providers: [ownerEntry({ provider: "openai-codex", snapshot })] };
 			},
