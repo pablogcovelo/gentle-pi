@@ -24,7 +24,7 @@ const ENGRAM = "3.7.2";
 const roots: string[] = [];
 after(() => {
 	for (const root of roots) {
-		try { chmodSync(root, 0o700); } catch {}
+		try { chmodSync(root, 0o700); } catch { /* best effort: this only re-widens the mode so the forced rmSync below can descend; nothing in the after() hook can act on a fixture that refuses to be re-widened */ }
 		rmSync(root, { recursive: true, force: true });
 	}
 });

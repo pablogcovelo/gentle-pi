@@ -173,12 +173,12 @@ const currentGrant = (manager: object | undefined) => {
 	return grant && grant.sessionId === (manager as GrantSession).getSessionId?.() ? grant : undefined;
 };
 
-export function clearPathGrants(manager: object): void {
+export function clearPathGrants(manager: GrantSession): void {
 	grants.delete(manager);
 }
 
 /** Records one human approval: the exact target, and a read root when a read-only tool asked. */
-export function recordPathGrant(manager: object, sessionId: string, toolName: string, target: string): void {
+export function recordPathGrant(manager: GrantSession, sessionId: string, toolName: string, target: string): void {
 	// The caller's session id, captured before the dialog: an approval never moves to a later session.
 	const existing = grants.get(manager);
 	const grant = existing?.sessionId === sessionId ? existing : { sessionId, targets: new Set<string>(), readRoots: new Set<string>() };

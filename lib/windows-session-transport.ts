@@ -5,8 +5,6 @@ import {
 	ActiveSessionClientError,
 	FrameDecoder,
 	SessionPresenceError,
-	TransportProtocolError,
-	encodeAckFrame,
 	encodeNotificationFrame,
 	type AckFrame,
 	type PresenceRecord,
@@ -196,10 +194,6 @@ const hasPrivateData = (value: unknown): boolean => {
 	}
 	return false;
 };
-const validNotification = (value: unknown): value is NotificationFrame => {
-	try { encodeNotificationFrame(value as NotificationFrame); return true; } catch { return false; }
-};
-
 /** Parse one public JSONL frame. The helper never exposes a host path, SID, or exception. */
 export function parseWindowsHostFrame(line: string): HostReply {
 	if (typeof line !== "string" || Buffer.byteLength(line, "utf8") > MAX_CONTROL_BYTES) throw safeError("invalid Windows transport frame");
@@ -401,7 +395,7 @@ export class WindowsSessionTransportHost {
 	}
 
 	async stopListener(record: PresenceRecord) {
-		const valid = validRecord(record as unknown as Record<string, unknown>);
+		const valid = validRecord(record);
 		const matchesPending = this.listenerPendingIdentity?.sessionId === valid.sessionId && this.listenerPendingIdentity.createdAt === valid.createdAt;
 		const matchesActive = this.listenerActiveIdentity?.sessionId === valid.sessionId && this.listenerActiveIdentity.endpoint === valid.endpoint && this.listenerActiveIdentity.createdAt === valid.createdAt;
 		// Revoke a matching pending epoch before awaiting the stop RPC. Its delayed
@@ -536,7 +530,7 @@ export class WindowsSessionTransportHost {
 			this.listenerActiveIdentity = undefined;
 		}
 		for (const [id, pending] of [...this.pending]) if (pending.kind === "ack") this.settle(id, safeError("Windows transport listener failed"));
-		try { this.listenerFailure?.(generation); } catch {}
+		try { this.listenerFailure?.(generation); } catch { /* a listener-failure observer must not disturb failure settlement; nothing here can act on its error */ }
 	}
 	private detachOwnedListeners(keepClose: boolean) {
 		const child = this.child;
@@ -577,7 +571,7 @@ export class WindowsSessionTransportHost {
 	private closeInput() {
 		if (this.inputClosed) return;
 		this.inputClosed = true;
-		try { this.child?.stdin.end(); } catch {}
+		try { this.child?.stdin.end(); } catch { /* ending an already-destroyed stdin can throw; the child is being torn down either way */ }
 	}
 	private failCleanup() {
 		if (this.childClosed) return;
@@ -599,7 +593,7 @@ export class WindowsSessionTransportHost {
 	private requestChildKill() {
 		if (this.childClosed || this.childKillRequested) return;
 		this.childKillRequested = true;
-		try { this.child?.kill(); } catch {}
+		try { this.child?.kill(); } catch { /* kill can throw when the child already exited; the grace timer still enforces closure */ }
 	}
 	private scheduleCleanupKill() {
 		if (this.childClosed || this.childKillRequested) return;
@@ -639,7 +633,7 @@ export class WindowsSessionTransportHost {
 		this.listenerActiveIdentity = undefined;
 		this.stopped = true;
 		for (const id of [...this.pending.keys()]) this.settle(id, transportError(message, code));
-		if (generation !== undefined) { try { this.listenerFailure?.(generation); } catch {} }
+		if (generation !== undefined) { try { this.listenerFailure?.(generation); } catch { /* a listener-failure observer must not disturb abort; nothing here can act on its error */ } }
 		void this.releaseOwnedChild(closeChild).catch(() => {});
 	}
 }
@@ -729,11 +723,11 @@ export class WindowsSessionPresenceRegistry {
 	clearListenerFailure(callback: WindowsHostFailureCallback) { if (this.listenerFailure === callback) this.listenerFailure = undefined; }
 	async record(sessionId: string, createdAt = Date.now()) { try { return validRecord(await this.host.request("record", { sessionId, createdAt })); } catch { registryError(undefined); } }
 	presencePath(_record: PresenceRecord) { throw new SessionPresenceError("unsafe_path", "unsafe transport path"); }
-	async publish(record: PresenceRecord) { try { await this.host.request("publish", { record: validRecord(record as unknown as Record<string, unknown>) }); } catch { registryError(undefined); } }
+	async publish(record: PresenceRecord) { try { await this.host.request("publish", { record: validRecord(record) }); } catch { registryError(undefined); } }
 	async list(excludeSessionId?: string): Promise<readonly SessionPresenceCandidate[]> { return (await this.listActivations(excludeSessionId)).map((record) => Object.freeze({ sessionId: record.sessionId, reachability: "unknown" as const })); }
 	async listActivations(excludeSessionId?: string): Promise<readonly WindowsRecord[]> { try { const value = await this.host.request("list", { ...(excludeSessionId === undefined ? {} : { excludeSessionId }) }); if (!Array.isArray(value.records) || value.records.length > 64) throw new Error(); return Object.freeze(value.records.map((record) => validRecord(record))); } catch { registryError(undefined); } }
 	async resolve(sessionId: string): Promise<WindowsRecord> { try { return validRecord(await this.host.request("resolve", { sessionId })); } catch { registryError(undefined); } }
-	async removeOwn(record: PresenceRecord) { try { await this.host.request("remove", { record: validRecord(record as unknown as Record<string, unknown>) }); } catch { /* identity-bound owned cleanup is intentionally best effort */ } }
+	async removeOwn(record: PresenceRecord) { try { await this.host.request("remove", { record: validRecord(record) }); } catch { /* identity-bound owned cleanup is intentionally best effort */ } }
 	async startListener(sessionId: string): Promise<WindowsRecord> {
 		// listen resolves only after the helper has atomically armed and published it.
 		try { return await this.host.listen(sessionId); } catch (error) { registryError(error); }
@@ -850,7 +844,7 @@ export class WindowsActiveSessionClient {
 			pending = { settled: false, settle: (error, result) => {
 				if (pending.settled) return;
 				pending.settled = true;
-				for (const timer of [pending.connectTimer, pending.ackTimer]) if (timer !== undefined) try { this.scheduler.clearTimeout(timer); } catch {}
+				for (const timer of [pending.connectTimer, pending.ackTimer]) if (timer !== undefined) try { this.scheduler.clearTimeout(timer); } catch { /* timer cleanup is best effort; the pending entry is already settled, so a stale handle cannot be acted on */ }
 				pending.connectTimer = pending.ackTimer = undefined;
 				if (pending.abort) options.signal?.removeEventListener("abort", pending.abort);
 				pending.cleanup?.();
@@ -896,12 +890,12 @@ export class WindowsActiveSessionClient {
 		};
 		const onConnect = () => {
 			if (pending.settled) return;
-			if (pending.connectTimer !== undefined) { try { this.scheduler.clearTimeout(pending.connectTimer); } catch {} pending.connectTimer = undefined; }
+			if (pending.connectTimer !== undefined) { try { this.scheduler.clearTimeout(pending.connectTimer); } catch { /* the handle may already be invalid on scheduler fakes; the deadline path still settles the entry */ } pending.connectTimer = undefined; }
 			try { socket.write(request); } catch { pending.settle(new ActiveSessionClientError("io_error")); return; }
 			if (pending.settled) return;
 			try {
 				const timer = this.scheduler.setTimeout(() => pending.settle(new ActiveSessionClientError("ack_timeout")), this.ackDeadlineMs);
-				if (pending.settled) { try { this.scheduler.clearTimeout(timer); } catch {} return; }
+				if (pending.settled) { try { this.scheduler.clearTimeout(timer); } catch { /* the handle may already be invalid on scheduler fakes; the entry is settled either way */ } return; }
 				pending.ackTimer = timer;
 			} catch { pending.settle(new ActiveSessionClientError("ack_timeout")); }
 		};
@@ -930,7 +924,7 @@ export class WindowsActiveSessionClient {
 			socket.once("error", onError);
 			if (pending.settled) return;
 			const timer = this.scheduler.setTimeout(() => pending.settle(new ActiveSessionClientError("connect_timeout")), this.connectDeadlineMs);
-			if (pending.settled) { try { this.scheduler.clearTimeout(timer); } catch {} return; }
+			if (pending.settled) { try { this.scheduler.clearTimeout(timer); } catch { /* the handle may already be invalid on scheduler fakes; the entry is settled either way */ } return; }
 			pending.connectTimer = timer;
 		} catch { pending.settle(new ActiveSessionClientError("io_error")); }
 	}

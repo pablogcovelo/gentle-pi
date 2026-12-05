@@ -227,6 +227,11 @@ function hasSnapshotShape(value: unknown): value is Snapshot {
 
 export function createVimEditorAdapter(value: unknown, version: string, editorClass: typeof Editor = Editor, verifiedVersion?: string) {
   if (!hasEditorIdentity(value, version, editorClass, verifiedVersion)) throw new Error("Unsupported Pi editor layout/version");
+  // SAFETY: value has passed hasEditorIdentity, which proves it is an instance of the audited
+  // Editor class at an audited pi-tui version; TypeScript still sees it as unknown because the
+  // audited private fields are not in the public type. Every PrivateEditor member is re-validated
+  // shape-by-shape immediately below, before the first use, so the two-hop cast only bridges the
+  // untyped host surface to the private view and is never trusted on its own.
   const editor = value as unknown as PrivateEditor;
   const s = editor.state;
   if (!s || !Array.isArray(s.lines) || s.lines.length === 0 || !s.lines.every((line) => typeof line === "string") ||
